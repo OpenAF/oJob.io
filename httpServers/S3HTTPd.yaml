@@ -3,8 +3,8 @@
 # How to run        : ojob S3HTTPd.yaml port=8080 uri=/data s3url=https://s3.example.com s3bucket=my-bucket s3prefix=public/
 # oPack dependencies: latest oJob-common; S3;
 #
-# Environment variables can also be used for every init value (for example
-# OJOB_PORT, OJOB_S3URL, OJOB_S3BUCKET, OJOB_S3ACCESSKEY and OJOB_S3SECRET).
+# Environment variables can use the same names as the arguments (for example
+# port, s3url, s3bucket, s3accessKey and s3secret).
 
 ojob:
   daemon     : true
@@ -17,6 +17,7 @@ ojob:
     pidFile     : "S3HTTPd.pid"
     killPrevious: false
   argsFromEnvs: true
+  shareArgs   : true
 
 include:
 - oJobHTTPd.yaml
@@ -44,18 +45,44 @@ help:
     desc: "Optional S3 region."
 
 jobs:
-# -----------------------------
-- name: Prepare S3 HTTP service
-  deps:
-  - HTTP Start Server
-  to: HTTP Service
+# ----------
+- name: Init
+  catch: printErr(exception); exit(1)
+  args:
+    mapLibs: false
   check:
     in:
-      port : toNumber.isNumber.default(8080)
-      uri  : isString.default("/") 
-      audit: toBoolean.isBoolean.default(true)
-      error: toBoolean.isBoolean.default(true)
+      host         : isString.default("0.0.0.0")
+      port         : toNumber.isNumber.default(8080)
+      uri          : isString.default("/")
+      s3url        : isString
+      s3bucket     : isString
+      s3prefix     : isString.default("")
+      audit        : toBoolean.isBoolean.default(true)
+      error        : toBoolean.isBoolean.default(true)
       auditTemplate: isString.default("AUDIT S3 HTTP | {{method}} {{uri}} {{reply.status}} {{{reply.mimetype}}} ({{header.remote-addr}}; {{header.user-agent}})")
+  exec: | #js
+    loadLib("s3.js")
+
+    args.uri        = args.uri.replace(/\/+$/, "") || "/"
+    args.s3prefix   = args.s3prefix.replace(/^\/+/, "")
+    args.s3accessKey = isNull(args.s3accessKey) ? __ : args.s3accessKey
+    args.s3secret    = isNull(args.s3secret) ? __ : args.s3secret
+    args.s3region    = isNull(args.s3region) ? __ : args.s3region
+    if (args.s3prefix.length > 0 && !args.s3prefix.endsWith("/")) args.s3prefix += "/"
+
+    global.__s3HTTPd = _$(global.__s3HTTPd).isMap().default({})
+    global.__s3HTTPd[String(args.port)] = {
+      uri   : args.uri,
+      bucket: args.s3bucket,
+      prefix: args.s3prefix,
+      s3    : new S3(args.s3url, args.s3accessKey, args.s3secret, args.s3region)
+    }
+    log("S3 HTTP | serving s3://" + args.s3bucket + "/" + args.s3prefix + " at " + args.uri + " on port " + args.port)
+
+# -----------------------------
+- name: Prepare S3 HTTP service
+  to: HTTP Service
   args:
     execURI: | #js
       var cfg = global.__s3HTTPd[String(port)]
@@ -100,38 +127,8 @@ jobs:
         logErr("S3 HTTP | " + request.method + " " + requestURI + " -> s3://" + cfg.bucket + "/" + objectName + " failed: " + message)
         return ow.server.httpd.reply({ error: status == 404 ? "Not found" : "Unable to retrieve S3 object" }, status, "application/json")
       }
-  exec: | #js
-    loadLib("s3.js")
-
-    args.host       = _$(args.host).isString().default("0.0.0.0")
-    args.port       = _$(args.port).toNumber().isNumber().default(8080)
-    args.uri        = _$(args.uri).isString().default("/").replace(/\/+$/, "") || "/"
-    args.s3url      = _$(args.s3url, "s3url").isString().$_()
-    args.s3bucket   = _$(args.s3bucket, "s3bucket").isString().$_()
-    args.s3prefix   = _$(args.s3prefix).isString().default("").replace(/^\/+/, "")
-    args.s3accessKey = isNull(args.s3accessKey) ? __ : args.s3accessKey
-    args.s3secret    = isNull(args.s3secret) ? __ : args.s3secret
-    args.s3region    = isNull(args.s3region) ? __ : args.s3region
-    if (args.s3prefix.length > 0 && !args.s3prefix.endsWith("/")) args.s3prefix += "/"
-    global._args = args
-
-    global.__s3HTTPd = _$(global.__s3HTTPd).isMap().default({})
-    global.__s3HTTPd[String(args.port)] = {
-      uri   : args.uri,
-      bucket: args.s3bucket,
-      prefix: args.s3prefix,
-      s3    : new S3(args.s3url, args.s3accessKey, args.s3secret, args.s3region)
-    }
-    // The job arguments use defaults so that the descriptor is self-contained;
-    // replace them with the effective CLI/environment init values before
-    // forwarding to HTTP Service.
-    args.port = args.port
-    args.uri  = args.uri
-    log("S3 HTTP | serving s3://" + args.s3bucket + "/" + args.s3prefix + " at " + args.uri + " on port " + args.port)
 
 todo:
-- name: HTTP Start Server
-  args: |
-    ({ port: args.port, host: args.host, mapLibs: false })
-
-- name: Prepare S3 HTTP service
+- Init
+- HTTP Start Server
+- Prepare S3 HTTP service
