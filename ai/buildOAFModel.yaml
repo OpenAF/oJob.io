@@ -1,235 +1,436 @@
 # Author: Nuno Aguiar
 help:
-  text   : Build the environment model variable OAF_MODEL 
-  expects: 
-  - name     : type
-    desc     : The type of the model
-    example  : text-davinci-002
-    mandatory: false
-  - name     : key
-    desc     : The API key for the model
-    example  : sk-xxxxxx
-    mandatory: false
-  - name     : url
-    desc     : The base URL for the model API
-    example  : https://api.openai.com/v1
-    mandatory: false
-  - name     : model
-    desc     : The model to use
-    example  : gpt-4o
-    mandatory: false
-  - name     : temperature
-    desc     : The temperature to use
-    example  : 0.7
-    mandatory: false
-  - name     : libs
-    desc     : Comma-separated list of additional libraries to load
-    example  : utils/logger.js,@myPack/helper.js
-    mandatory: false
+  text: |
+    Build copy-paste shell commands for OAF_MODEL (main), OAF_LC_MODEL (low-cost),
+    OAF_DECIDE_MODEL (decision), and OAF_EMBED_MODEL (embedding).
+    Select variables and a provider, then pick a model for each variable.
+    Model discovery contacts the provider and can start the GitHub Copilot CLI.
+    AWS and GitHub Copilot use their existing authentication.
 
-todo:
-- Build OAF_MODEL
+    Examples
+      ojob ojob.io/ai/buildOAFModel
+      ojob ojob.io/ai/buildOAFModel libs=ghcopilot,aws
+      ojob ojob.io/ai/buildOAFModel format=json shell=powershell
+
+    Load the same provider libraries in the application that uses the exports.
+    For example, pass libs="@ghcopilot/ghcopilot.js,@AWS/aws.js" to Mini-A.
+  expects:
+  - name: type
+    desc: Initial provider (openai, gemini, anthropic, ollama, or a provider loaded with libs)
+    example: ollama
+    mandatory: false
+  - name: key
+    desc: API key for the initial OpenAI, Gemini, or Anthropic connection. Use the masked prompt to keep secrets out of shell history.
+    mandatory: false
+  - name: url
+    desc: Base URL for the initial connection when supported
+    example: http://localhost:11434
+    mandatory: false
+  - name: model
+    desc: Model ID for the first selected variable. Defaults vars to OAF_MODEL when supplied without vars.
+    example: gemma3
+    mandatory: false
+  - name: temperature
+    desc: Temperature for models using the initial provider when supported
+    example: "0.7"
+    mandatory: false
+  - name: libs
+    desc: Comma-separated library paths, @oPack/file.js references, or shortcuts aws and ghcopilot
+    example: ghcopilot,aws
+    mandatory: false
+  - name: format
+    desc: Output format (slon by default, or json)
+    example: json
+    mandatory: false
+  - name: shell
+    desc: Output shell (bash by default, zsh, or powershell)
+    example: powershell
+    mandatory: false
+  - name: vars
+    desc: Comma-separated environment variable names to configure
+    example: OAF_MODEL,OAF_LC_MODEL
+    mandatory: false
+  - name: region
+    desc: AWS region for the initial connection when using Bedrock
+    example: eu-west-1
+    mandatory: false
+  - name: timeout
+    desc: Timeout in milliseconds for the initial connection
+    example: "900000"
+    mandatory: false
+  - name: maxtokens
+    desc: Maximum output tokens for models using the initial provider when supported
+    example: "2048"
+    mandatory: false
 
 ojob:
-  opacks      :
-  - openaf: 20250715
-  catch       : printErrnl("[" + job.name + "] "); if (isDef(exception.javaException)) exception.javaException.printStackTrace(); else printErr(exception)
-  logToConsole: true   # to change when finished
+  opacks:
+  - openaf: 20261212
+  logToConsole: false
 
-init:
-  providers:
-  - openai
-  - ollama
-  - anthropic
-  - gemini
-  - bedrock
-
-  options:
-    openai:             
-    - model
-    - timeout
-    - temperature
-    - key
-    - url
-    gemini:
-    - model
-    - timeout
-    - key
-    - temperature
-    - url
-    bedrock:
-    - timeout
-    - options.model
-    - options.temperature
-    - options.region
-    - options.params.max_tokens
-    ollama:
-    - model
-    - url
-    - timeout
-    - temperature
-    anthropic:
-    - model
-    - key
-    - timeout
-    - temperature
-    - url
-
+todo:
+- Build model exports
 
 jobs:
-# ----------------------
-- name : Build OAF_MODEL
-  check:
-    in:
-      type       : isString.default(__)
-      key        : isString.default(__)
-      url        : isString.default(__)
-      model      : isString.default(__)
-      temperature: toNumber.isNumber.default(__)
-      libs       : isString.default(__)
-  exec : | #js
-    // Load additional libraries if specified
-    if (isDef(args.libs) && args.libs.length > 0) {
-      args.libs.split(",").map(r => r.trim()).filter(r => r.length > 0).forEach(lib => {
-        log(`Loading library: ${lib}...`)
+- name: Build model exports
+  exec: | #js
+    var slots = {
+      OAF_MODEL: "Main",
+      OAF_LC_MODEL: "Low-cost",
+      OAF_DECIDE_MODEL: "Decision",
+      OAF_EMBED_MODEL: "Embedding"
+    }
+    var providerOptions = {
+      openai:    { key: true, url: true, temperature: true, embeddings: true },
+      gemini:    { key: true, url: true, temperature: true, embeddings: true },
+      anthropic: { key: true, url: true, temperature: true, decision: false },
+      ollama:    { url: true, temperature: true, embeddings: true },
+      bedrock:   { nested: true, region: true, temperature: true },
+      ghcopilot: { nested: true }
+    }
+    var libraryShortcuts = { aws: "@AWS/aws.js", ghcopilot: "@ghcopilot/ghcopilot.js" }
+    var cancelled = {}
+    var ui
+
+    var supplied = value => value != null && isDef(value) && String(value).trim() !== ""
+    var argument = (value, fallback) => supplied(value) ? String(value).trim() : fallback
+    var csv = value => argument(value, "").split(",").map(part => part.trim()).filter(part => part !== "")
+    var has = (map, name) => Object.prototype.hasOwnProperty.call(map, name)
+
+    var getUI = () => {
+      if (isUnDef(ui)) {
         try {
-          if (lib.startsWith("@")) {
-            if (/^\@([^\/]+)\/(.+)\.js$/.test(lib)) {
-              var _ar = lib.match(/^\@([^\/]+)\/(.+)\.js$/)
-              var _path = getOPackPath(_ar[1])
-              var _file = _path + "/" + _ar[2] + ".js"
-              if (io.fileExists(_file)) {
-                loadLib(_file)
-              } else {
-                logErr(`Library '${lib}' not found.`)
-              }
-            } else {
-              logErr(`Library '${lib}' does not have the correct format (@oPack/library.js).`)
-            }
-          } else {
-            loadLib(lib)
-          }
-        } catch(e) {
-          logErr(`Failed to load library ${lib}: ${e.message}`)
+          ui = askConsole()
+        } catch (e) {
+          throw new Error("OpenAF could not open an interactive terminal.")
+        }
+      }
+      return ui
+    }
+    var read = prompt => {
+      var value = ask(prompt, __, getUI())
+      if (value == null) throw cancelled
+      return String(value).trim()
+    }
+    var choiceIndex = (choice, labels) => {
+      if (!supplied(choice)) throw cancelled
+      var index = labels.indexOf(String(choice))
+      if (index < 0 && /^\d+$/.test(String(choice))) index = Number(choice)
+      if (index < 0 || index >= labels.length) throw cancelled
+      return index
+    }
+    var choose = (prompt, labels) => choiceIndex(askChoose(prompt, labels, 8, __, getUI()), labels)
+
+    var parseNumber = (value, integer) => {
+      var text = argument(value, "")
+      if (!(integer ? /^\d+$/ : /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i).test(text)) return __
+      var number = Number(text)
+      if (integer ? Number.isSafeInteger(number) && number > 0 : isFinite(number) && number >= 0) return number
+      return __
+    }
+    var numericArgument = (name, integer) => {
+      if (!supplied(args[name])) return __
+      var number = parseNumber(args[name], integer)
+      if (isUnDef(number)) throw new Error(name + " must be " + (integer ? "a positive integer." : "a nonnegative number."))
+      return number
+    }
+    var askNumber = (label, integer, fallback) => {
+      while (true) {
+        var value = read(label + " [Enter for " + (isDef(fallback) ? fallback : "provider default") + "]: ")
+        if (value === "") return fallback
+        var number = parseNumber(value, integer)
+        if (isDef(number)) return number
+        printErr(integer ? "Enter a positive integer." : "Enter a nonnegative number.")
+      }
+    }
+
+    var loadLibrary = name => {
+      var path = has(libraryShortcuts, name.toLowerCase()) ? libraryShortcuts[name.toLowerCase()] : name
+      try {
+        if (path.charAt(0) === "@") {
+          var match = /^@([^/]+)\/(.+\.js)$/.exec(path)
+          if (match == null) throw new Error("Expected @oPack/file.js.")
+          var root = getOPackPath(match[1])
+          if (!supplied(root)) throw new Error("oPack is unavailable.")
+          path = root + "/" + match[2]
+          if (!io.fileExists(path)) throw new Error("Library is unavailable.")
+        }
+        loadLib(path)
+      } catch (e) {
+        printErr("Could not load library " + name + ". Check the path and installed oPacks.")
+      }
+    }
+
+    var embeddingSlot = "OAF_EMBED_MODEL"
+    var decisionSlot = "OAF_DECIDE_MODEL"
+
+    var modelList = (entries, provider, slot) => {
+      var known = [], unknown = []
+      var embedding = slot === embeddingSlot
+      if (!isArray(entries)) return known
+      entries.forEach(entry => {
+        var id = isString(entry) ? entry : entry && (entry.id || entry.modelId || entry.name || entry.model)
+        if (!supplied(id) || /[\x00-\x1f\x7f-\x9f]/.test(String(id))) return
+        id = String(id).trim()
+        if (provider === "gemini") id = id.replace(/^models\//, "")
+        if (!supplied(id)) return
+        var methods = entry && entry.supportedGenerationMethods
+        var isEmbedding = /embed|bge[-_:]|e5[-_:]/i.test(id)
+        if (isArray(methods) && methods.length > 0) {
+          isEmbedding = methods.some(method => /embed/i.test(method))
+          var generates = methods.indexOf("generateContent") >= 0
+          var decides = slot === decisionSlot && methods.some(method => /decid|decision/i.test(method))
+          if (!embedding && !generates && !decides) return
+          if (embedding && !isEmbedding) return
+        }
+        var modalities = entry && entry.outputModalities
+        if (provider === "bedrock" && isArray(modalities) && modalities.indexOf("TEXT") < 0) return
+        if (embedding) {
+          (isEmbedding ? known : unknown).push(id)
+        } else if (!isEmbedding || isArray(methods) && methods.indexOf("generateContent") >= 0) {
+          known.push(id)
         }
       })
+      return Array.from(new Set(known.sort().concat(unknown.sort())))
     }
 
-    var iProvider = args.type, _out = {}
-    if (isUnDef(args.type)) {
-      iProvider = askChoose("Choose a provider: ", args.init.providers.sort())
-    }
-    _out.type = args.init.providers[iProvider]
-
-    // Does it have a key?
-    if (isDef(args.key)) _out.key = args.key
-    if (isUnDef(args.key) && args.init.options[args.init.providers[iProvider]].includes("key")) {
-      _out.key = askEncrypt("Enter your API key (it will be stored encrypted): ")
-      if (_out.key == null || _out.key == "") delete _out.key
-    }
-
-    // Does it have a url?
-    if (isDef(args.url)) _out.url = args.url
-    if (isUnDef(args.url) && args.init.options[args.init.providers[iProvider]].includes("url")) {
-      _out.url = ask("Enter the API base URL (or leave blank for default): ")
-      if (_out.url == null || _out.url == "") delete _out.url
-    }
-    
-    if (isDef(args.model)) _out.model = args.model
-    if (isUnDef(args.model) && args.init.options[args.init.providers[iProvider]].includes("model")) {
+    var catalogs = Object.create(null)
+    var discover = (config, slot) => {
+      var provider = config.type
+      var copilotDecision = provider === "ghcopilot" && slot === decisionSlot
+      var catalogKey = provider + (copilotDecision ? ":decision" : "")
+      if (has(catalogs, catalogKey)) return catalogs[catalogKey]
+      var client, adapter
+      var previousTimeout = __flags.HTTP_CON_TIMEOUT
+      var probe = clone(config)
+      // Keep discovery responsive independently of the inference timeout.
+      if (provider === "ghcopilot") {
+        probe.options.timeout = Math.min(15000, probe.options.timeout || 15000)
+      } else {
+        probe.timeout = Math.min(15000, probe.timeout || 15000)
+      }
       try {
-        var _models = $llm( clone(_out) ).getModels()
-        if (_models != null && _models.length > 0) {
-          if (isDef(_models[0].id)) {
-            var _m = _models.map(r => r.id).sort()
-            var _id = askChoose( "Choose a model: ", _m )
-            _out.model = _m[_id]
-          }
-          if (isDef(_models[0].name)) {
-            var _m = _models.map(r => r.name).map(r => r.replace(/^models\//, "")).sort()
-            var _name = askChoose( "Choose a model: ", _m )
-            _out.model = _m[_name]
-          }
-        }
-      } catch(e) {
-          $err(e)
-      }
-    }
-
-    // Does it have a model?
-    if (isUnDef(_out.model) && args.init.options[args.init.providers[iProvider]].includes("model")) {
-      _out.model = ask("Enter the model to use (or leave blank for default): ")
-      if (_out.model == "") delete _out.model
-    }
-
-    // Does it have a options model?
-    if (args.init.providers[iProvider] == "bedrock" && isUnDef(_out.model) && (_out.model == null || _out.model == "")) {
-      if (isUnDef(_out)) _out = {}
-      if (isUnDef(_out.options)) _out.options = {}
-
-      // Region
-      if (args.init.options[args.init.providers[iProvider]].includes("options.region")) {
-        _out.options.region = ask("Enter the AWS region (or leave blank for default): ")
-        if (_out.options.region == "") delete _out.options.region
-      }
-
-      var _models = $llm( clone(_out) ).getModels()
-      if (_models != null && _models.length > 0) {
-        if (isDef(_models[0].modelId)) {
-          var _m = _models.map(r => r.modelId).sort()
-          var _modelId = askChoose( "Choose a model: ", _m )
-          _out.options.model = _m[_modelId]
-        }
-        if (isDef(_models[0].name)) {
-          var _m = _models.map(r => r.name).map(r => r.replace(/^models\//, "")).sort()
-          var _name = askChoose( "Choose a model: ", _m )
-          _out.options.model = _m[_name]
-        }
-      }
-
-      if (isUnDef(_out.options.model) && args.init.options[args.init.providers[iProvider]].includes("options.model")) {
-        _out.options.model = ask("Enter the model to use (or leave blank for default): ")
-        if (_out.options.model == "") delete _out.options.model
-      }
-    }
-
-    // Timeout
-    _out.timeout = 900000
-
-    // Temperature
-    if (isDef(args.temperature) && args.init.providers[iProvider] != "bedrock") _out.temperature = args.temperature
-    if (isUnDef(args.temperature) && args.init.options[args.init.providers[iProvider]].includes("temperature")) {
-      var temp = ask("Enter the temperature (leave blank for default): ")
-      if (temp != "") {
-        _out.temperature = parseFloat(temp)
-      }
-    }
-
-    if (args.init.providers[iProvider] == "bedrock" && _out.temperature == null) {
-      if (isUnDef(_out.options)) _out.options = {}
-      if (args.init.options[args.init.providers[iProvider]].includes("options.temperature")) {
-        if (isDef(args.temperature)) {
-          _out.options.temperature = args.temperature
+        client = $llm(probe)
+        if (copilotDecision) {
+          adapter = client.getGPT().model
+          if (!isFunction(adapter.getDecisionModels)) return []
+          catalogs[catalogKey] = adapter.getDecisionModels()
         } else {
-          var temp = ask("Enter the temperature (leave blank for default): ")
-          if (temp != "") {
-            _out.options.temperature = parseFloat(temp)
+          catalogs[catalogKey] = client.getModels()
+        }
+        if (isArray(catalogs[catalogKey])) return catalogs[catalogKey]
+      } catch (e) {
+        // Provider errors can contain credentials or request details.
+      } finally {
+        try {
+          if (isUnDef(adapter) && isDef(client) && provider === "ghcopilot") adapter = client.getGPT().model
+          if (isDef(adapter) && isFunction(adapter.close)) adapter.close()
+        } catch (e) {
+          // A failed probe should still permit manual entry.
+        }
+        __flags.HTTP_CON_TIMEOUT = previousTimeout
+        if (isDef(client)) client.close()
+      }
+      return []
+    }
+
+    var bedrockTokenParams = (model, limit) => {
+      if (/amazon\.nova-/.test(model)) return { inferenceConfig: { max_new_tokens: limit } }
+      if (model === "" || /amazon\.titan-text/.test(model)) return { textGenerationConfig: { maxTokenCount: limit } }
+      if (/meta\.llama/.test(model)) return { max_gen_len: limit }
+      return { max_tokens: limit }
+    }
+    var tokenParams = {
+      openai:    (model, limit) => ({ max_completion_tokens: limit }),
+      gemini:    (model, limit) => ({ generationConfig: { maxOutputTokens: limit } }),
+      anthropic: (model, limit) => ({ max_tokens: limit }),
+      ollama:    (model, limit) => ({ num_predict: limit }),
+      bedrock:   bedrockTokenParams
+    }
+
+    // Quote string values so SLON preserves their type and accepts mixed quotes.
+    var slonString = value => "'" + JSON.stringify(value).slice(1, -1)
+      .replace(/\\"/g, "\\u0022").replace(/'/g, "\\'") + "'"
+    var toSlon = value => {
+      if (isString(value)) return slonString(value)
+      if (isArray(value)) return "[" + value.map(toSlon).join(" | ") + "]"
+      if (isMap(value)) {
+        return "(" + Object.keys(value).map(key => {
+          var label = /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? key : slonString(key)
+          return label + ": " + toSlon(value[key])
+        }).join(", ") + ")"
+      }
+      return JSON.stringify(value)
+    }
+
+    var run = () => {
+      var format = argument(args.format, "slon").toLowerCase()
+      var shell = argument(args.shell, "bash").toLowerCase()
+      if (["slon", "json"].indexOf(format) < 0) throw new Error("Use format=slon or format=json.")
+      if (["bash", "zsh", "powershell"].indexOf(shell) < 0) throw new Error("Use shell=bash, shell=zsh, or shell=powershell.")
+      var cliTimeout = numericArgument("timeout", true)
+      var cliTemperature = numericArgument("temperature", false)
+      var cliMaxTokens = numericArgument("maxtokens", true)
+
+      var requested = csv(args.vars)
+      var explicitModel = argument(args.model, "")
+      if (!requested.every(name => has(slots, name))) throw new Error("vars must contain supported OAF model variable names.")
+      if (requested.length === 0 && explicitModel !== "") requested = ["OAF_MODEL"]
+
+      ow.loadAI()
+      csv(args.libs).forEach(loadLibrary)
+      var providers = Object.keys(ow.ai.__gpttypes).sort()
+      var initialProvider = argument(args.type, "")
+      if (initialProvider !== "" && providers.indexOf(initialProvider) < 0) {
+        initialProvider = providers.find(name => name.toLowerCase() === initialProvider.toLowerCase()) || initialProvider
+      }
+      if (initialProvider !== "" && providers.indexOf(initialProvider) < 0) {
+        throw new Error("The requested type is unavailable. Check type and libs (for example, libs=ghcopilot,aws).")
+      }
+
+      if (requested.length === 0) {
+        var names = Object.keys(slots)
+        var labels = names.map(name => name + " (" + slots[name] + ")")
+        var selected = askChooseMultiple("Select model variables", labels, labels.length, __, getUI())
+        if (!isArray(selected) || selected.length === 0) return
+        requested = selected.map(choice => names[choiceIndex(choice, labels)])
+      }
+      requested = Array.from(new Set(requested))
+
+      var connections = Object.create(null)
+      var connect = provider => {
+        if (has(connections, provider)) return connections[provider]
+        var config = { type: provider }
+        var initial = provider === initialProvider
+        if (!has(providerOptions, provider)) {
+          while (true) {
+            var raw = read("Connection settings for " + provider + " in SLON or JSON [Enter for defaults, use secure credential references]: ")
+            if (raw === "") break
+            var parsed
+            try { parsed = af.fromJSSLON(raw) } catch (e) {}
+            if (isMap(parsed)) {
+              config = parsed
+              config.type = provider
+              break
+            }
+            printErr("Enter a SLON or JSON map.")
           }
+        } else {
+          var hints = providerOptions[provider]
+          if (hints.nested) config.options = {}
+          if (hints.key) {
+            if (initial && supplied(args.key)) {
+              var key = String(args.key)
+              config.key = String(Packages.openaf.AFCmdBase.afc.dIP(key)) === key ? af.encrypt(key) : key
+            } else {
+              config.key = askEncrypt("API key for " + provider + ": ", getUI())
+              if (!supplied(config.key)) throw cancelled
+            }
+          }
+          if (hints.url) {
+            var url = initial && supplied(args.url) ? argument(args.url, "") : read("Base URL for " + provider + " [Enter for provider default]: ")
+            if (url !== "") config.url = url
+          }
+          if (hints.region) {
+            var region = initial && supplied(args.region) ? argument(args.region, "") : read("AWS region [Enter for provider default]: ")
+            if (region !== "") config.options.region = region
+          }
+          var timeout = initial && isDef(cliTimeout)
+            ? cliTimeout
+            : askNumber("Timeout in milliseconds", true, provider === "ghcopilot" ? 120000 : 900000)
+          if (provider === "ghcopilot") config.options.timeout = timeout
+          else config.timeout = timeout
         }
+        connections[provider] = config
+        return config
       }
+
+      var provider = initialProvider
+      var exports = requested.map((slot, index) => {
+        var eligible = providers.filter(name => {
+          var hints = has(providerOptions, name) ? providerOptions[name] : {}
+          if (slot === embeddingSlot) return hints.embeddings === true
+          if (slot === decisionSlot) return hints.decision !== false
+          return true
+        })
+        if (eligible.length === 0) throw new Error("No compatible provider is available for " + slot + ".")
+        var config, model
+        var suppliedModel = index === 0 && explicitModel !== ""
+        if (suppliedModel && provider !== "" && eligible.indexOf(provider) < 0) {
+          throw new Error(provider + " does not support " + slot + ". Choose a compatible type for the supplied model.")
+        }
+        while (true) {
+          if (eligible.indexOf(provider) < 0) {
+            provider = eligible[choose("Provider for " + slot, eligible)]
+          }
+          if (initialProvider === "") initialProvider = provider
+          config = clone(connect(provider))
+          if (suppliedModel) {
+            model = explicitModel
+            break
+          }
+          var models = modelList(discover(config, slot), provider, slot)
+          if (models.length === 0) printErr("No models listed for " + provider + ". Enter a model ID or switch providers.")
+          var choices = ["Enter model ID manually"]
+          var canSwitch = eligible.length > 1
+          if (canSwitch) choices.push("Switch provider")
+          var actionCount = choices.length
+          var picked = choose(slot + " model (" + provider + ")", choices.concat(models))
+          if (picked >= actionCount) {
+            model = models[picked - actionCount]
+            break
+          }
+          if (canSwitch && picked === 1) {
+            provider = eligible[choose("Switch provider for " + slot, eligible)]
+            continue
+          }
+          var needsModel = slot === embeddingSlot || slot === decisionSlot
+          do {
+            model = read("Model ID for " + slot + (needsModel ? ": " : " [Enter for provider default]: "))
+            if (needsModel && model === "") printErr("Enter a model ID for " + slot + ".")
+          } while (needsModel && model === "")
+          break
+        }
+
+        var hints = has(providerOptions, provider) ? providerOptions[provider] : { nested: isMap(config.options) }
+        var modelConfig = hints.nested ? config.options : config
+        if (model !== "") {
+          modelConfig[provider === "ghcopilot" && slot === decisionSlot ? "decisionModel" : "model"] = model
+          // Mini-A validates the top-level model even for adapters with nested settings.
+          if (slot === decisionSlot) config.model = model
+        }
+        var supportsTuning = slot !== embeddingSlot && (slot !== decisionSlot || provider === "bedrock")
+        if (supportsTuning && hints.temperature) {
+          var temperature = provider === initialProvider && isDef(cliTemperature)
+            ? cliTemperature
+            : askNumber("Temperature for " + slot, false)
+          if (isDef(temperature)) modelConfig.temperature = temperature
+        }
+        if (supportsTuning && has(tokenParams, provider)) {
+          var limit = provider === initialProvider && isDef(cliMaxTokens)
+            ? cliMaxTokens
+            : askNumber("Maximum output tokens for " + slot, true)
+          if (isDef(limit)) modelConfig.params = tokenParams[provider](model, limit)
+        }
+        var value = format === "json" ? JSON.stringify(config) : toSlon(config)
+        if (shell === "powershell") {
+          // PowerShell also recognizes smart apostrophes as delimiters.
+          value = value.replace(/[\u2018-\u201b]/g, quote => "\\u" + quote.charCodeAt(0).toString(16))
+          return "$env:" + slot + " = '" + value.replace(/'/g, "''") + "'"
+        }
+        return "export " + slot + "='" + value.replace(/'/g, "'\\''") + "'"
+      })
+      print(exports.join("\n"))
     }
 
-    // max tokens for bedrock
-    if (args.init.providers[iProvider] == "bedrock") {
-      if (isUnDef(_out.options)) _out.options = {}
-      if (args.init.options[args.init.providers[iProvider]].includes("options.params.max_tokens")) {
-        var maxTokens = ask("Enter the max tokens (leave blank for default): ")
-        if (maxTokens != "") {
-          _out.options.params = {}
-          _out.options.params.max_tokens = parseInt(maxTokens)
-        }
+    try {
+      run()
+    } catch (e) {
+      var interrupted = isDef(e.javaException) && e.javaException instanceof Packages.jline.console.UserInterruptException
+      if (e !== cancelled && !interrupted) {
+        printErr(e.message || String(e))
+        throw e
       }
+    } finally {
+      if (isDef(ui)) ui.close()
     }
-
-    print()
-    print(`${ansiColor('FAINT,ITALIC', 'OAF_MODEL="')}${af.toCSLON(_out)}${ansiColor('FAINT,ITALIC', '"')}`)

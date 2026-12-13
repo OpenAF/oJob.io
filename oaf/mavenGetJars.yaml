@@ -19,6 +19,8 @@ init:
           <groupId>{{group}}</groupId>
           <artifactId>{{id}}</artifactId>
           <version>{{version}}</version>
+          {{#if type}}<type>{{type}}</type>{{/if}}
+          {{#if classifier}}<classifier>{{classifier}}</classifier>{{/if}}
         </dependency>{{/each}}
       </dependencies>
       <build>
@@ -80,18 +82,17 @@ help:
     example  : .
     mandatory: false
   - name     : updateTransitive
-    desc     : If true, transitive dependencies of the declared artifacts will also be added as direct dependencies pinned to their own latest version (overriding whatever older version was pulled in transitively)
+    desc     : "If true, compile/runtime transitive dependencies are discovered with Maven and added as direct dependencies. Discovery repeats after upgrades to include newly introduced dependencies. With updateLevel=1 or 2, their resolved versions are upgraded within that boundary; with updateLevel=0 (default), their latest versions are selected. Metadata lookup failures keep the resolved version."
     example  : true
     mandatory: false
   - name     : updateLevel
-    desc     : "Opt-in upgrades of declared numeric release versions: 0 (default) keeps pinned versions; 1 selects the latest patch within the same major/minor; 2 selects the latest minor/patch within the same major. Qualified versions and version ranges are kept. Missing versions and latest=true retain their existing latest-version behavior. Does not change updateTransitive."
+    desc     : "Opt-in upgrades of declared numeric release versions: 0 (default) keeps pinned versions; 1 selects the latest patch within the same major/minor; 2 selects the latest minor/patch within the same major. Qualified versions and version ranges are kept. Missing versions and latest=true retain their existing latest-version behavior. Also applies to resolved transitive versions when updateTransitive=true; with updateLevel=0, updateTransitive retains its latest-version behavior."
     example  : 1
     mandatory: false
 
 ojob:
   opacks      :
   - openaf: 20211229
-  - Maven  : 20260528
   catch       : logErr(exception)
   logToConsole: true   # to change when finished 
 
@@ -173,7 +174,7 @@ jobs:
     if (isArray(fdata.artifacts)) {
       data.deps = fdata.artifacts.map(r => {
         if (isDef(r.id) && isDef(r.group)) {
-            if (isUnDef(r.version) || r.latest === true) r.version = (new ow.java.maven()).getLatestVersion((r.group + "." + r.id).replace(/\./g, "/"))
+            if (isUnDef(r.version) || r.latest === true) r.version = (new ow.java.maven()).getLatestVersion(r.group.replace(/\./g, "/") + "/" + r.id)
             else if (args.updateLevel > 0) r.version = updateVersion(r)
             if (isDef(r.template)) {
               io.writeFileYAML(args.init.tmpfolder + "/.maven.yaml", { artifacts: [ { id: r.id, group: r.group, version: r.version, template: r.template } ]})
@@ -192,28 +193,53 @@ jobs:
     }
 
     if (args.updateTransitive) {
-      loadLib(getOPackPath("Maven") + "/maven.js")
-      var m = new Maven()
-      var seenGA = {}
-      data.deps.forEach(r => { seenGA[r.group + ":" + r.id] = true })
-
-      var extras = {}
-      data.deps.forEach(r => {
-        try {
-          m.resolve(r.group + ":" + r.id + ":" + r.version).forEach(a => {
-            var ga = a.groupId + ":" + a.artifactId
-            if (!seenGA[ga] && isUnDef(extras[ga])) extras[ga] = { group: a.groupId, id: a.artifactId }
-          })
-        } catch(e) {
-          log("Could not resolve transitive dependencies for " + r.group + ":" + r.id + ":" + r.version + ": " + String(e))
+      // Use the same resolver as the download step, including runtime dependencies.
+      var dependencyKey = r => r.group + ":" + r.id + ":" + (r.type || "jar") + ":" + (r.classifier || "")
+      var seen = {}
+      data.deps.forEach(r => { seen[dependencyKey(r)] = true })
+      var complete = false
+      for (var pass = 0; pass < 20; pass++) {
+        io.writeFileString(args.init.tmpfolder + "/pom.xml", templify(args.init.pomxml, data))
+        log("Checking transitive dependencies with Maven (pass " + (pass + 1) + ")")
+        var listing = args.init.tmpfolder + "/.maven-dependencies.txt"
+        io.rm(listing)
+        var result = $sh("mvn dependency:list -DincludeScope=runtime -DexcludeTransitive=false -DoutputFile=.maven-dependencies.txt -DappendOutput=false -DoutputAbsoluteArtifactFilename=false")
+          .pwd(args.init.tmpfolder)
+          .get(0)
+        if (result.exitcode != 0 || !io.fileExists(listing)) {
+          throw "Could not list Maven dependencies: " + result.stdout + " " + result.stderr
         }
-      })
 
-      Object.keys(extras).forEach(ga => {
-        var e = extras[ga]
-        e.version = (new ow.java.maven()).getLatestVersion((e.group + "." + e.id).replace(/\./g, "/"))
-        data.deps.push(e)
-      })
+        var added = 0
+        io.readFileAsArray(listing).forEach(line => {
+          // dependency:list may append ANSI-colored module information.
+          var fields = line.replace(/\x1b\[[0-9;]*m/g, "").trim().split(/\s+/)[0].split(":")
+          if (fields.length != 5 && fields.length != 6) return
+          var scope = fields[fields.length - 1]
+          if (scope != "compile" && scope != "runtime") return
+          var e = { group: fields[0], id: fields[1], type: fields[2], version: fields[fields.length - 2] }
+          if (fields.length == 6) e.classifier = fields[3]
+          var key = dependencyKey(e)
+          if (seen[key]) return
+          seen[key] = true
+          if (args.updateLevel > 0) {
+            e.version = updateVersion(e)
+          } else {
+            try {
+              e.version = (new ow.java.maven()).getLatestVersion(e.group.replace(/\./g, "/") + "/" + e.id)
+            } catch(e1) {
+              log("Could not check updates for " + e.group + ":" + e.id + ": " + String(e1) + "; keeping resolved version")
+            }
+          }
+          data.deps.push(e)
+          added++
+        })
+        if (added == 0) {
+          complete = true
+          break
+        }
+      }
+      if (!complete) throw "Transitive dependency discovery did not converge after 20 passes"
     }
 
     io.writeFileString(args.init.tmpfolder + "/pom.xml", templify(args.init.pomxml, data))
