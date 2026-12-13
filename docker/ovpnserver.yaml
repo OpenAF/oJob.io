@@ -1,6 +1,7 @@
-# Author: Nuno Aguiar
+# Author: Nuno Aguiar, Andre Gomes
 help:
-  text   : Creates an openvpn docker daemon and shell scripts to add/del/list users.
+  text   : Creates an openvpn docker daemon and shell scripts to add/del/list users. OpenVPN logs are appended to openvpn.log in the configuration volume. Compression and legacy compression framing are disabled.
+  # Requires PQ-capable clients; RSA certificate authentication remains classical.
   expects:
   - name     : url
     desc     : The vpn external url (either "tcp://some.address" or "udp://some.address")
@@ -129,7 +130,17 @@ jobs:
     log("Generating openvpn configuration for " + global.url + "...");
     //res = $sh("docker run -v " + global.volume + ":/etc/openvpn --log-driver=none --rm " + args.init.img + " ovpn_genconfig -N -d -s 10.200.0.0/16 -C 'AES-256-CBC' -a 'SHA384' -u " + global.url).prefix("config").get(0);
     var cmd = "docker run -v " + global.volume + ":/etc/openvpn --log-driver=none --rm " + args.init.img + " ovpn_genconfig ";
-    cmd += "-C 'AES-256-CBC:AES-256-GCM' -a 'SHA384' -b ";
+    cmd += "-C 'AES-256-GCM:CHACHA20-POLY1305' -a 'SHA384' -b -L ";
+    cmd += "-e 'data-ciphers-fallback AES-256-GCM' ";
+    cmd += "-E 'data-ciphers-fallback AES-256-GCM' ";
+    cmd += "-e 'tls-version-min 1.3' ";
+    cmd += "-E 'tls-version-min 1.3' ";
+    cmd += "-e 'tls-groups X25519MLKEM768' ";
+    cmd += "-E 'tls-groups X25519MLKEM768' ";
+    cmd += "-e 'tls-ciphersuites TLS_AES_256_GCM_SHA384' ";
+    cmd += "-E 'tls-ciphersuites TLS_AES_256_GCM_SHA384' ";
+    cmd += "-e 'allow-compression no' ";
+    cmd += "-E 'allow-compression no' ";
     if (!toBoolean(args.default)) cmd += "-d ";
     if (toBoolean(args.nat))      cmd += "-N ";
     if (isDef(args.route))        cmd += "-p 'route " + args.route + "' ";
@@ -139,6 +150,9 @@ jobs:
     print(cmd);
     res = $sh(cmd + global.url).prefix("config").get(0);
     if (res.exitcode != 0) throw "Failed to create openvpn configuration.";
+
+    res = $sh("docker run -v " + global.volume + ":/etc/openvpn --log-driver=none --rm --entrypoint sed " + args.init.img + " -i '/^comp-lzo no$/d; /^push \"comp-lzo no\"$/d' /etc/openvpn/openvpn.conf").prefix("config").get(0);
+    if (res.exitcode != 0) throw "Failed to remove legacy compression framing from openvpn configuration.";
 
     log("Initializing PKI...");
     if (isDef(args.pass)) {
