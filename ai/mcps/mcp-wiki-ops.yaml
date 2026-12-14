@@ -84,6 +84,16 @@ help:
     desc     : If true, disable write operations in this MCP server.
     example  : "false"
     mandatory: false
+  - name     : wikiretrievalv2
+    desc     : Prefer V2 passage retrieval (default true); unpublished wikis use legacy retrieval with a warning; false forces legacy behavior
+    example  : "true"
+    mandatory: false
+  - name     : wikiretrievalconfig
+    desc     : Validated SLON/JSON advanced passage, cache and artifact budgets
+    mandatory: false
+  - name     : wikitelemetry
+    desc     : Record local aggregate retrieval telemetry (off by default); writable managers persist it, read-only managers keep it in memory
+    mandatory: false
   - name     : wikilexical
     desc     : "SLON/JSON Lucene lexical configuration. Defaults to {language: 'english'}; supports inline synonyms and an optional synonymsFile."
     example  : "{ language: 'english', synonymsFile: 'synonyms.txt' }"
@@ -103,6 +113,14 @@ help:
   - name     : wikimounts
     desc     : "SLON/JSON array of read-only wiki mounts: [{name, backend, root|bucket|prefix|url|...}]"
     example  : "[{name: 'team', backend: 'fs', root: './team-wiki'}]"
+    mandatory: false
+  - name     : wikimountshint
+    desc     : "Opt-in: list mounted wikis (name, label, description; falls back to each mount's index.md description) in the context tool description so the model knows which topics the wikis cover. Snapshot at tools/list time; costs prompt tokens."
+    example  : "true"
+    mandatory: false
+  - name     : wikimountshintmax
+    desc     : Maximum mounts listed by wikimountshint (default 12); the rest are summarized as "+N more"
+    example  : "12"
     mandatory: false
   - name     : audit
     desc     : "If true (or env OJOB_MCP_AUDIT), logs every MCP tool call (tool name and arguments, handled generically by oJobMCP.yaml) plus every page actually fetched from a remote wikibackend (s3, es) -- backend, resolved location (s3://bucket/key or es:index/path), and byte count -- via OpenAF's log() function. The latter also covers pages fetched internally while serving lint/reindex/graph_build, not just the top-level edit/maintain tool calls."
@@ -127,10 +145,12 @@ todo:
     ((fnsMeta)): &MCPFNSMETA
       context:
         name       : context
-        description: "[ORIENTATION] Get a compact overview of {{label}}: page count, sections, mounts, and recent changes. Call this once at the start of any wiki task."
+        description: "[ORIENTATION] Get a compact overview of {{label}}, including available wiki names for the wiki selector.{{{$wikiMountsHint}}}"
         inputSchema:
           type      : object
-          properties: {}
+          properties:
+            wiki: { type: string, description: "One wiki name: primary or a mount name. Omitted means primary; retrieval status applies only to that wiki." }
+            path: { type: string, description: "Alternatively select a mount with @name/ or wiki:@name/." }
         annotations:
           title         : context
           readOnlyHint  : true
@@ -159,6 +179,9 @@ todo:
             page:
               type       : string
               description: Optional page-path filter.
+            wiki:
+              oneOf: [ { type: string }, { type: array, items: { type: string } } ]
+              description: "Optional primary, mount name, '*', or selected array. Mounted lint is read-only."
         annotations:
           title         : lint
           readOnlyHint  : true
@@ -173,6 +196,7 @@ todo:
             path:
               type       : string
               description: "Target markdown page path. Must not start with @mount/ (mounts are read-only)."
+            wiki: { type: string, description: "Optional explicit target; only primary can be modified." }
             content:
               type       : string
               description: Page content or partial content for edit modes.
@@ -204,13 +228,13 @@ todo:
 
       maintain:
         name       : maintain
-        description: "Run structural wiki maintenance in {{label}}: init (create section index), move (relocate + repair links), delete. All writes go to primary wiki only."
+        description: "Run primary-wiki maintenance: init, move, delete, or v2 repair_heading (revision-bound missing-heading proposal; dry-run by default, explicit approval to apply, no model)."
         inputSchema:
           type      : object
           properties:
             op:
               type       : string
-              description: Operation name (`init`, `move`, `delete`).
+              description: Operation name (`init`, `move`, `delete`, `repair_heading`).
             path:
               type       : string
               description: Source page path for `move`/`delete`, or section path for `init`.
@@ -225,6 +249,10 @@ todo:
               type       : boolean
               description: Allow move target overwrite.
               default    : false
+            wiki: { type: string, description: "Optional explicit target; only primary can be modified." }
+            revision: { type: string, description: "Exact current revision required for repair_heading." }
+            dryRun: { type: boolean, default: true, description: "repair_heading proposes without writes by default." }
+            approved: { type: boolean, default: false, description: "Explicit approval of the revision-bound heading repair." }
           required  : [ op ]
         annotations:
           title         : maintain
@@ -233,9 +261,11 @@ todo:
 
       reindex:
         name       : reindex
-        description: "Trigger a full wiki reindex in {{label}} (search indexes plus wiki graph; syncs FalkorDB when configured)."
+        description: "Trigger a full primary-wiki reindex in {{label}}. Mounted wikis are read-only and are not reindexed by this server."
         inputSchema:
           type      : object
+          properties:
+            wiki: { type: string, description: "Optional primary only; mount selectors are rejected." }
         annotations:
           title         : reindex
           readOnlyHint  : false
@@ -243,13 +273,33 @@ todo:
 
       graph_build:
         name       : graph_build
-        description: "Build wiki graph (structural always; semantic optional when configured). Syncs FalkorDB automatically when configured."
+        description: "Build wiki graph. Semantic extraction is deterministic; optional models are serial and budgeted. Full rebuild retains valid caches; force ignores them; resume continues pending work."
         inputSchema:
           type      : object
           properties:
-            semantic:
-              type   : boolean
-              default: false
+            extraction: { type: string, enum: [structural, semantic] }
+            modelHelp: { type: string, enum: [off, auto] }
+            strategy: { type: string, enum: [incremental, full, resume] }
+            force: { type: boolean }
+            maxCalls: { type: integer, minimum: 1 }
+            maxTokens: { type: integer, minimum: 1 }
+            maxMinutes: { type: number, exclusiveMinimum: 0 }
+            preset: { type: string, enum: [small, moderate, large, custom, reset] }
+            semantic: { type: boolean, description: Legacy semantic=true maps to semantic extraction with automatic assistance. }
+
+      graph_settings:
+        name: graph_settings
+        description: Read shared graph defaults, or explicitly save preferences for a writable wiki. Force and resume are per-run actions.
+        inputSchema:
+          type: object
+          properties:
+            save: { type: boolean, default: false }
+            extraction: { type: string, enum: [structural, semantic] }
+            modelHelp: { type: string, enum: [off, auto] }
+            maxCalls: { type: integer, minimum: 1 }
+            maxTokens: { type: integer, minimum: 1 }
+            maxMinutes: { type: number, exclusiveMinimum: 0 }
+            preset: { type: string, enum: [small, moderate, large, custom, reset] }
 
       graph_falkor:
         name       : graph_falkor
@@ -266,6 +316,7 @@ todo:
       edit        : Wiki edit page
       maintain    : Wiki maintain
       reindex     : Wiki reindex
+      graph_settings: Wiki graph settings
       graph_build : Wiki graph build
       graph_falkor: Wiki graph falkor
   ((else)):
@@ -315,14 +366,24 @@ jobs:
       label               : isString.default("wiki")
       wikiaccess          : isString.default("rw")
       wikiopsreadonly     : toBoolean.isBoolean.default(false)
+      wikiretrievalv2: toBoolean.isBoolean.default(__)
+      wikiretrievalconfig: isString.default(__)
+      wikitelemetry       : toBoolean.isBoolean.default(__)
       wikilexical         : isString.default(__)
       wikisourceurl       : isString.default(__)
       wikisourcefield     : isString.default(__)
       wikisourceinline    : toBoolean.isBoolean.default(false)
       wikimounts          : isString.default(__)
+      wikimountshint      : toBoolean.isBoolean.default(false)
+      wikimountshintmax   : toNumber.isNumber.default(12)
       audit               : default(__)
   exec : | #js
-    loadLib("mini-a-mcp-wiki.js")
+    var miniALibraryRoot = String(new java.io.File(String(ow.oJob.__file)).getCanonicalFile().getParentFile().getParent())
+    if (!io.fileExists(miniALibraryRoot + "/js/mini-a-paths.js")) miniALibraryRoot = getOPackPath("mini-a")
+    if (!isString(miniALibraryRoot) || !io.fileExists(miniALibraryRoot + "/js/mini-a-paths.js")) throw new Error("Cannot locate the Mini-A package for " + ow.oJob.__file)
+    loadLib(miniALibraryRoot + "/js/mini-a-paths.js")
+    __miniAPackageRoot = __miniAResolvePackageRoot(miniALibraryRoot)
+    loadLib(__miniAPath("js/wiki/mini-a-mcp-wiki.js"))
     var access = String(args.wikiaccess || "rw").toLowerCase().trim() === "ro" ? "ro" : "rw"
     __miniAMcpWikiInit(args, {
       access   : access,
@@ -334,7 +395,7 @@ jobs:
   check:
     in: {}
   exec : | #js
-    return global.__wikiTool.wiki({ operation: "context" })
+    return global.__wikiTool.wiki({ operation: "context", wiki: args.wiki, path: args.path })
 
 - name : Wiki lint
   check:
@@ -344,12 +405,16 @@ jobs:
       severity : isString.default("")
       type     : isString.default("")
       page     : isString.default("")
+      wiki     : default(__)
   exec : | #js
-    var report = global.__wikiTool.wiki({
-      operation: "lint",
-      staleDays: args.staleDays,
-      compact  : false
+    var selected = isDef(args.wiki) ? global.__wikiManager.resolveWikiSelection(args.wiki) : global.__wikiManager.resolveWikiSelection("*")
+    if (!selected.ok) return selected
+    var reports = selected.targets.map(function(target) {
+      var report = target.manager.lint(__, { staleDays: args.staleDays })
+      if (isObject(report) && isArray(report.issues)) report.issues.forEach(function(issue) { issue.wiki = target.name })
+      return report
     })
+    var report = reports.length === 1 ? reports[0] : { summary: {}, issues: [].concat.apply([], reports.map(function(r) { return isArray(r.issues) ? r.issues : [] })) }
     if (isString(report)) return report
     if (args.compact !== true) return report
     var issues = isArray(report.issues) ? report.issues : []
@@ -378,7 +443,12 @@ jobs:
       lineEnd   : toNumber.isNumber.default(__)
       section   : isString.default("")
       raw       : toBoolean.isBoolean.default(false)
+      wiki      : default(__)
   exec : | #js
+    var selected = isDef(args.wiki) ? global.__wikiManager.resolveWikiSelection(args.wiki) : { ok: true, targets: [{ name: "primary", manager: global.__wikiManager }] }
+    if (!selected.ok) return selected
+    if (selected.targets.length !== 1) return { ok: false, error: "ambiguous-wiki-selection", message: "edit requires exactly one wiki when wiki is provided" }
+    if (selected.targets[0].name !== "primary") return { ok: false, error: "wiki-read-only", wiki: selected.targets[0].name }
     var opts = {
       append    : args.append === true,
       lineInsert: isNumber(args.lineInsert) && args.lineInsert > 0 ? args.lineInsert : __,
@@ -407,8 +477,20 @@ jobs:
       to           : isString.default("")
       leaveRedirect: toBoolean.isBoolean.default(false)
       overwrite    : toBoolean.isBoolean.default(false)
+      wiki         : default(__)
+      revision     : isString.default("")
+      dryRun       : toBoolean.isBoolean.default(true)
+      approved     : toBoolean.isBoolean.default(false)
   exec : | #js
+    var selected = isDef(args.wiki) ? global.__wikiManager.resolveWikiSelection(args.wiki) : { ok: true, targets: [{ name: "primary", manager: global.__wikiManager }] }
+    if (!selected.ok) return selected
+    if (selected.targets.length !== 1) return { ok: false, error: "ambiguous-wiki-selection", message: "maintain requires exactly one wiki when wiki is provided" }
+    if (selected.targets[0].name !== "primary") return { ok: false, error: "wiki-read-only", wiki: selected.targets[0].name }
     var op = String(args.op).toLowerCase().trim()
+    if (op === "repair_heading") {
+      if (!global.__wikiManager._retrievalV2 || !isFunction(global.__wikiManager.knowledgeRepairStructure)) return {ok:false,error:"v2-required",writes:0,modelCalls:0}
+      return global.__wikiManager.knowledgeRepairStructure({kind:"missing-heading",path:args.path,revision:args.revision,dryRun:args.dryRun,approved:args.approved})
+    }
     if (op === "init") {
       return global.__wikiTool.wiki({ operation: "init", path: args.path })
     }
@@ -424,21 +506,32 @@ jobs:
         overwrite    : args.overwrite
       })
     }
-    return { ok: false, error: "unknown op: " + op + ". use init|move|delete" }
+    return { ok: false, error: "unknown op: " + op + ". use init|move|delete|repair_heading" }
 
 - name : Wiki reindex
+  check:
+    in:
+      wiki: default(__)
   exec : | #js
+    var selected = isDef(args.wiki) ? global.__wikiManager.resolveWikiSelection(args.wiki) : { ok: true, targets: [{ name: "primary", manager: global.__wikiManager }] }
+    if (!selected.ok) return selected
+    if (selected.targets.length !== 1 || selected.targets[0].name !== "primary") return { ok: false, error: "wiki-read-only", wiki: selected.targets.length === 1 ? selected.targets[0].name : "*" }
     return global.__wikiTool.wiki({ operation: "reindex" })
 
 - name : Wiki graph build
+  exec : | #js
+    var params = { operation: "build" }
+    ;["extraction", "modelHelp", "strategy", "force", "maxCalls", "maxTokens", "maxMinutes", "preset", "semantic"].forEach(function(k) { if (isDef(args[k])) params[k] = args[k] })
+    return global.__wikiTool.graph(params)
+
+- name : Wiki graph settings
   check:
     in:
-      semantic: toBoolean.isBoolean.default(false)
+      save: toBoolean.isBoolean.default(false)
   exec : | #js
-    return global.__wikiTool.graph({
-      operation: "build",
-      semantic : args.semantic === true
-    })
+    var params = { operation: args.save === true ? "defaults" : "settings" }
+    ;["extraction", "modelHelp", "maxCalls", "maxTokens", "maxMinutes", "preset"].forEach(function(k) { if (isDef(args[k])) params[k] = args[k] })
+    return global.__wikiTool.graph(params)
 
 - name : Wiki graph falkor
   check:

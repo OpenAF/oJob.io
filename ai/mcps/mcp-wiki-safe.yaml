@@ -68,6 +68,16 @@ help:
     desc     : Local cache directory used for downloaded S3 Lucene artifacts
     example  : "/var/cache/mini-a/wiki"
     mandatory: false
+  - name     : wikiretrievalv2
+    desc     : Prefer V2 passage retrieval (default true); unpublished wikis use legacy retrieval with a warning; false forces legacy behavior
+    example  : "true"
+    mandatory: false
+  - name     : wikiretrievalconfig
+    desc     : Validated SLON/JSON advanced passage, cache and artifact budgets
+    mandatory: false
+  - name     : wikitelemetry
+    desc     : Record local aggregate retrieval telemetry (off by default); read-only managers keep it in memory
+    mandatory: false
   - name     : wikilexical
     desc     : "SLON/JSON Lucene lexical configuration. Defaults to {language: 'english'}; supports inline synonyms and an optional synonymsFile."
     example  : "{ language: 'english', synonymsFile: 'synonyms.txt' }"
@@ -124,12 +134,25 @@ help:
   - name     : wikirestrictstate
     desc     : Optional persistent restricted-retrieval ledger path outside wikiroot
     mandatory: false
+  - name     : wikiid
+    desc     : "Logical wiki namespace for shared restricted references and cooldowns. Use the same stable ID on replicas serving one wiki, and a different ID for each independent wiki. Default: a deterministic safe fingerprint of the effective wiki backend configuration. Explicit IDs are recommended for replicated/container deployments."
+    example  : "engineering"
+    mandatory: false
   - name     : wikirestrictrefch
-    desc     : "SLON/JSON OpenAF channel definition to store search-issued references and page cooldowns (default: this process's own memory only). Set this to share references across multiple mcp-wiki-safe replicas behind the same load balancer (e.g. Kubernetes), so a read call can consume a reference issued by a search call on a different replica. Use a channel with real per-key ops across writers, such as redis (`simple`/`file` are single-writer only, fine standalone but unsafe shared by concurrent replicas). Entries are discarded once their TTL/cooldown elapses."
+    desc     : "SLON/JSON OpenAF channel definition to store search-issued references and page cooldowns (default: this process's own memory only). State is namespaced by wikiid, so one Redis/channel can safely serve several wikis. Set this to share references across replicas of the same wiki behind a load balancer; those replicas must use the same wikiid. Quota/ref/cooldown transactions are coordinated within one writer JVM. Multiple writer JVMs require external coordination; per-key Redis/Mongo operations alone are insufficient. Use the same policy and wikiid for one namespace. Entries are discarded once their TTL/cooldown elapses."
     example  : "(type: 'redis', options: (host: 'redis.svc', port: 6379))"
     mandatory: false
   - name     : audit
     desc     : "If true (or env OJOB_MCP_AUDIT), logs every MCP tool call (tool name and arguments, handled generically by oJobMCP.yaml) plus every page actually fetched from a remote wikibackend (s3, http, es) -- backend, resolved location (s3://bucket/key, URL, or es:index/path), and byte count -- via OpenAF's log() function. Only the resolved location is logged, never the opaque reference exposed to restricted-mode callers."
+    example  : "false"
+    mandatory: false
+
+  - name     : modern
+    desc     : Enable modern MCP alongside the legacy protocol. Also settable with OJOB_MCP_MODERN.
+    example  : "true"
+    mandatory: false
+  - name     : wikimcpskills
+    desc     : Set false to disable skill publication on a modern MCP connection.
     example  : "false"
     mandatory: false
 
@@ -140,7 +163,7 @@ todo:
   - (httpdStart   ): "${onport:-8080}"
   - (httpdHealthz ): "${onport:-8080}"
   - (httpdMetrics ): "${onport:-8080}"
-  - (httpdMCP     ): "${onport:-8080}"
+  - (wikiHttpMCP     ): "${onport:-8080}"
     ((toolPrefix )): "${toolPrefix:-}"
     ((tplDesc    )): true
     ((description)): &MCPSERVER
@@ -151,78 +174,80 @@ todo:
     ((fnsMeta)): &MCPFNSMETA
       search:
         name       : search
-        description: "[START HERE] Search {{label}} for a targeted answer. This is lexical keyword retrieval, not semantic question answering: use specific keywords, names, aliases, and short phrases. A compatible Lucene index is used when available; otherwise the permitted wiki scope is scanned. When explicitly enabled, graph-related pages may be returned only as opaque supplemental references. Always call this before read. Returns bounded title+description metadata and an opaque, short-lived read reference per match; it never returns page paths or full content. Safe-mode policy caps results and disables broad/scoped/regex/context searches."
+        description: '{{#if ($wikiRestricted)}}[START HERE] Search {{label}} for a targeted answer. This is lexical keyword retrieval, not semantic question answering: use specific keywords, names, aliases, and short phrases. A compatible Lucene index is used when available; otherwise the permitted wiki scope is scanned. When explicitly enabled, graph-related pages may be returned only as opaque supplemental references. With compatible passage artifacts, relevance selects the private excerpt used by read. Always call this before read. Returns bounded title+description metadata and an opaque, short-lived read reference per match; it never returns page paths or full content. Unpublished wikis retain legacy retrieval with an operator warning; existing incompatible or corrupt V2 publications remain unavailable. Safe-mode policy caps results and disables broad/scoped/regex/context searches.{{else}}Search {{label}} with specific terms, names or aliases. Returns ordinary page paths. Read the relevant page or section.{{/if}}'
         inputSchema:
           type      : object
           properties:
             query:
               type       : string
-              description: "Lexical keyword query for page metadata/body. Prefer exact terms, names, aliases, and short phrases; this is not a semantic natural-language question-answering field. Must meet the configured minimum length."
+              description: '{{#if ($wikiRestricted)}}Lexical keyword query for page metadata/body. Prefer exact terms, names, aliases, and short phrases; this is not a semantic natural-language question-answering field. Must meet the configured minimum length.{{else}}Lexical keyword query for page metadata or body.{{/if}}'
             limit:
               type       : integer
-              description: Maximum results requested; safe-mode policy applies its lower configured cap.
+              description: '{{#if ($wikiRestricted)}}Maximum results requested; safe-mode policy applies its lower configured cap.{{else}}Maximum results requested.{{/if}}'
               default    : 20
             caseSensitive:
               type       : boolean
-              description: Accepted for compatibility; safe mode always uses case-insensitive matching.
+              description: '{{#if ($wikiRestricted)}}Accepted for compatibility; safe mode always uses case-insensitive matching.{{else}}Enable case-sensitive matching.{{/if}}'
               default    : false
             regex:
               type       : boolean
-              description: Accepted for compatibility; safe mode never enables regular-expression matching.
+              description: '{{#if ($wikiRestricted)}}Accepted for compatibility; safe mode never enables regular-expression matching.{{else}}Treat the query as a regular expression.{{/if}}'
               default    : false
             contextLines:
               type       : integer
-              description: Accepted for compatibility; safe mode returns bounded metadata instead of line snippets.
+              description: '{{#if ($wikiRestricted)}}Accepted for compatibility; safe mode returns bounded metadata instead of line snippets.{{else}}Number of context lines around each match.{{/if}}'
               default    : 0
             path:
               type       : string
-              description: Accepted for compatibility; safe mode searches the permitted wiki scope rather than a caller-supplied path.
+              description: '{{#if ($wikiRestricted)}}Accepted for compatibility; safe mode searches the permitted wiki scope rather than a caller-supplied path.{{else}}Optional page path to scope the search.{{/if}}'
           required  : [ query ]
         annotations:
           title         : search
           readOnlyHint  : true
-          idempotentHint: true
+          idempotentHint: false
 
       read:
         name       : read
-        description: "Read a bounded excerpt from {{label}} using the opaque reference returned by search. References are single-use and short-lived. For a focused excerpt, use section= or a valid startLine/endLine range; the configured line and character caps still apply."
+        description: '{{#if ($wikiRestricted)}}Read a bounded excerpt from {{label}} using the opaque reference returned by search. References are single-use and short-lived. In v2 the server selects passages and includes complete prerequisite/warning/header context when it fits the same disclosure caps; incomplete:true means required support was omitted. Legacy references may select a section or valid line range within the configured caps.{{else}}Read a page or section from {{label}} using the path returned by search.{{/if}}'
         inputSchema:
           type      : object
           properties:
             path:
               type       : string
-              description: "Opaque reference returned by search, not a wiki page path. \"reference\" is also accepted as an alias for this same value."
+              description: '{{#if ($wikiRestricted)}}Opaque reference returned by search, not a wiki page path. "reference" is also accepted as an alias for this same value.{{else}}Page path returned by search.{{/if}}'
             reference:
               type       : string
-              description: Alias for "path" -- the opaque reference returned by search. Provide either this or "path", not both.
+              description: '{{#if ($wikiRestricted)}}Alias for "path" -- the opaque reference returned by search. Provide either this or "path", not both.{{else}}Alias for path. Provide either this or path.{{/if}}'
             startLine:
               type       : integer
-              description: Optional 1-based excerpt start line; the requested range must fit within the safe-mode line cap.
+              description: '{{#if ($wikiRestricted)}}Optional 1-based excerpt start line; the requested range must fit within the safe-mode line cap.{{else}}Optional 1-based start line.{{/if}}'
             endLine:
               type       : integer
-              description: Optional 1-based excerpt end line; the requested range must fit within the safe-mode line cap.
+              description: '{{#if ($wikiRestricted)}}Optional 1-based excerpt end line; the requested range must fit within the safe-mode line cap.{{else}}Optional 1-based end line.{{/if}}'
             section:
               type       : string
-              description: Read only the body under this heading name, subject to the safe-mode excerpt caps.
+              description: '{{#if ($wikiRestricted)}}Read only the body under this heading name, subject to the safe-mode excerpt caps.{{else}}Read the body under this heading.{{/if}}'
             countLines:
               type       : boolean
-              description: Accepted for compatibility but unavailable in safe mode, because it would disclose page structure.
+              description: '{{#if ($wikiRestricted)}}Accepted for compatibility but unavailable in safe mode, because it would disclose page structure.{{else}}Return the total number of lines.{{/if}}'
               default    : false
             compact:
               type       : boolean
-              description: Accepted for compatibility; safe mode always returns its bounded content-only response.
+              description: '{{#if ($wikiRestricted)}}Accepted for compatibility; safe mode returns bounded content, with incomplete:true when required v2 support cannot fit.{{else}}Return compact output.{{/if}}'
               default    : false
-          required  : [ path ]
+          anyOf:
+          - required: [ path ]
+          - required: [ reference ]
         annotations:
           title         : read
           readOnlyHint  : true
-          idempotentHint: true
+          idempotentHint: false
 
-    ((fns    )): &MCPFNS
+    ((fns)): &MCPFNS
       search: Wiki search pages
       read  : Wiki read page
   ((else)):
-  - (stdioMCP  ): *MCPSERVER
+  - (wikiStdioMCP  ): *MCPSERVER
     ((toolPrefix)): "${toolPrefix:-}"
     ((tplDesc   )): true
     ((fnsMeta   )): *MCPFNSMETA
@@ -245,6 +270,37 @@ include:
 - oJobMCP.yaml
 
 jobs:
+- name: Start Wiki HTTP MCP
+  typeArgs:
+    shortcut:
+      name  : wikiHttpMCP
+      keyArg: port
+      args  :
+        description: description
+        toolPrefix : toolPrefix
+        tplDesc    : tplDesc
+        fnsMeta    : fnsMeta
+        fns        : fns
+  from: Set Wiki MCP Skills
+  to  : HTTP MCP Server
+
+- name: Start Wiki STDIO MCP
+  typeArgs:
+    shortcut:
+      name  : wikiStdioMCP
+      keyArg: description
+      args  :
+        toolPrefix : toolPrefix
+        tplDesc    : tplDesc
+        fnsMeta    : fnsMeta
+        fns        : fns
+  from: Set Wiki MCP Skills
+  to  : STDIO MCP Server
+
+- name: Set Wiki MCP Skills
+  exec: | #js
+    args.skills = global.__miniAMcpWiki.skills
+
 - name : Init
   check:
     in:
@@ -264,6 +320,9 @@ jobs:
       wikihttptimeout         : toNumber.isNumber.default(30000)
       wikiartifactrefreshsecs : toNumber.isNumber.default(0)
       wikiindexdir            : isString.default(__)
+      wikiretrievalv2: toBoolean.isBoolean.default(__)
+      wikiretrievalconfig: isString.default(__)
+      wikitelemetry          : toBoolean.isBoolean.default(__)
       wikilexical             : isString.default(__)
       usewikigraph            : toBoolean.isBoolean.default(false)
       wikirestrictprofile     : isString.default("tight")
@@ -279,12 +338,18 @@ jobs:
       wikirestrictwindow      : toNumber.isNumber.default(__)
       wikirestrictpagecooldown: toNumber.isNumber.default(__)
       wikirestrictstate       : isString.default(__)
+      wikiid                  : isString.default(__)
       wikirestrictrefch       : isString.default(__)
       label                   : isString.default("wiki")
       wikimounts              : isString.default(__)
       audit                   : default(__)
   exec : | #js
-    loadLib("mini-a-mcp-wiki.js")
+    var miniALibraryRoot = String(new java.io.File(String(ow.oJob.__file)).getCanonicalFile().getParentFile().getParent())
+    if (!io.fileExists(miniALibraryRoot + "/js/mini-a-paths.js")) miniALibraryRoot = getOPackPath("mini-a")
+    if (!isString(miniALibraryRoot) || !io.fileExists(miniALibraryRoot + "/js/mini-a-paths.js")) throw new Error("Cannot locate the Mini-A package for " + ow.oJob.__file)
+    loadLib(miniALibraryRoot + "/js/mini-a-paths.js")
+    __miniAPackageRoot = __miniAResolvePackageRoot(miniALibraryRoot)
+    loadLib(__miniAPath("js/wiki/mini-a-mcp-wiki.js"))
     // restricted retrieval is this server's default and only supported mode,
     // regardless of any caller-supplied/env "wikirestrict" value, EXCEPT for
     // the explicit "off" profile below, which is an opt-in escape hatch that
@@ -297,6 +362,8 @@ jobs:
       allowRestrictedGraphHints: args.usewikigraph === true,
       logPrefix               : "mcp-wiki-safe"
     })
+    ow.template.addHelper("$wikiRestricted", function() { return info.restriction.enabled })
+    __miniAMcpWikiSkills(args, info, true)
     if (restrictOff) {
       if (isMap(info.restriction) && info.restriction.enabled === true) throw "mcp-wiki-safe: restricted retrieval failed to deactivate"
       printErrnl("[mcp-wiki-safe] WARNING: restricted retrieval disabled (profile: off) -- serving raw, unbounded search/read; only expose this to trusted clients")
@@ -307,24 +374,24 @@ jobs:
 - name : Wiki search pages
   check:
     in:
-      query        : isString
-      limit        : toNumber.isNumber.default(20)
-      caseSensitive: toBoolean.isBoolean.default(false)
-      regex        : toBoolean.isBoolean.default(false)
-      contextLines : toNumber.isNumber.default(0)
-      path         : isString.default("")
+      query        : default(__)
+      limit        : default(__)
+      caseSensitive: default(__)
+      regex        : default(__)
+      contextLines : default(__)
+      path         : default(__)
   exec : | #js
     return __miniAMcpWikiRestrictedSearch(args)
 
 - name : Wiki read page
   check:
     in:
-      path      : isString.default(__)
-      reference : isString.default(__)
-      startLine : toNumber.isNumber.default(__)
-      endLine   : toNumber.isNumber.default(__)
-      section   : isString.default(__)
-      countLines: toBoolean.isBoolean.default(false)
-      compact   : toBoolean.isBoolean.default(false)
+      path      : default(__)
+      reference : default(__)
+      startLine : default(__)
+      endLine   : default(__)
+      section   : default(__)
+      countLines: default(__)
+      compact   : default(__)
   exec : | #js
     return __miniAMcpWikiRestrictedRead(args)

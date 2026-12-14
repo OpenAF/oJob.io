@@ -87,6 +87,12 @@ todo:
             planformat:
               type       : string
               description: Format of the provided plan file (markdown or json).
+            adaptivecontext:
+              type       : boolean
+              description: Use the receiving model's remaining input budget to size omitted tool limits.
+            maxcontextdiscovery:
+              type       : boolean
+              description: Discover model context limits when available.
             convertplan:
               type       : boolean
               description: Convert an existing plan to another format.
@@ -170,9 +176,11 @@ jobs:
       rtm            : toNumber.isNumber.default(__)
       tpm            : toNumber.isNumber.default(__)
       maxsteps       : toNumber.isNumber.default(15)
+      adaptivecontext: toBoolean.isBoolean.default(__)
+      maxcontextdiscovery: toBoolean.isBoolean.default(__)
       maxcontext     : toNumber.isNumber.default(0)
       contextguard   : toBoolean.isBoolean.default(false)
-      contextguardbudget: toNumber.isNumber.default(32000)
+      contextguardbudget: toNumber.isNumber.default(0)
       toolresultmaxinline: toNumber.isNumber.default(__)
       readresultmaxmatches: toNumber.isNumber.default(__)
       compressgoal   : toBoolean.isBoolean.default(false)
@@ -202,6 +210,7 @@ jobs:
       auditch        : isString.default(__)
       model          : isString.default(__)
       modellc        : isString.default(__)
+      modeldec       : isString.default(__)
       __format       : isString.default(__)
   exec : | #js
     var baseArgs = {}
@@ -223,6 +232,8 @@ jobs:
       planmode    : true,
       planformat  : true,
       convertplan : true,
+      adaptivecontext: true,
+      maxcontextdiscovery: true,
       contextguard: true,
       contextguardbudget: true,
       toolresultmaxinline: true,
@@ -231,7 +242,7 @@ jobs:
 
     var mergedArgs = merge({}, baseArgs)
     Object.keys(incomingArgs).forEach(function(key) {
-      if (allowedRemoteKeys[key] === true) {
+      if (allowedRemoteKeys[key] === true && isDef(incomingArgs[key])) {
         mergedArgs[key] = incomingArgs[key]
       }
     })
@@ -241,7 +252,7 @@ jobs:
     var booleanKeys = [
       "usetools", "useutils", "mcpdynamic", "mcplazy", "useshell", "readwrite",
       "shellallowpipes", "shellbatch", "checkall", "verbose", "debug", "raw",
-      "chatbotmode", "useplanning", "forceupdates", "planmode", "convertplan", "resumefailed", "contextguard"
+      "chatbotmode", "useplanning", "forceupdates", "planmode", "convertplan", "resumefailed", "contextguard", "adaptivecontext", "maxcontextdiscovery"
     ]
     booleanKeys.forEach(function(key) {
       if (isDef(preparedArgs[key])) {
@@ -264,7 +275,7 @@ jobs:
 
       var presets = {}
       try {
-        var modesPath = getOPackPath("mini-a") + "/mini-a-modes.yaml"
+        var modesPath = __miniAPath("mini-a-modes.yaml")
         var loaded = io.readFileYAML(modesPath)
         if (isMap(loaded) && isMap(loaded.modes)) {
           presets = loaded.modes
@@ -334,7 +345,7 @@ jobs:
       delete preparedArgs.mcpConfig
     }
 
-    [ "knowledge", "rules", "state", "model", "modellc", "auditch" ].forEach(function(key) {
+    [ "knowledge", "rules", "state", "model", "modellc", "modeldec", "auditch" ].forEach(function(key) {
       if (isDef(preparedArgs[key]) && !isString(preparedArgs[key])) {
         preparedArgs[key] = stringify(preparedArgs[key], __, "")
       }

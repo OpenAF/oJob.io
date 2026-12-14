@@ -64,6 +64,16 @@ help:
     desc     : Local cache directory used for downloaded S3 search and graph artifacts
     example  : "/var/cache/mini-a/wiki"
     mandatory: false
+  - name     : wikiretrievalv2
+    desc     : Prefer V2 passage retrieval (default true); unpublished wikis use legacy retrieval with a warning; false forces legacy behavior
+    example  : "true"
+    mandatory: false
+  - name     : wikiretrievalconfig
+    desc     : "Validated SLON/JSON passage, cache and artifact budgets; readPolicy auto (default) adopts published analysis for read-only V2 wikis, strict requires configured analysis to match"
+    mandatory: false
+  - name     : wikitelemetry
+    desc     : Record local aggregate retrieval telemetry (off by default); read-only managers keep it in memory
+    mandatory: false
   - name     : wikilexical
     desc     : "SLON/JSON Lucene lexical configuration. Defaults to {language: 'english'}; supports inline synonyms and an optional synonymsFile."
     example  : "{ language: 'english', synonymsFile: 'synonyms.txt' }"
@@ -89,8 +99,49 @@ help:
     example  : "Team wiki"
     mandatory: true
   - name     : wikimounts
-    desc     : "SLON/JSON array of read-only wiki mounts: [{name, backend, root|bucket|prefix|url|...}]"
-    example  : "[{name: 'team', backend: 'fs', root: './team-wiki'}]"
+    desc     : "SLON/JSON array of read-only wiki mounts: [{name, label?, description?, wikiguide?, backend, root|bucket|prefix|url|...}]. name is the stable MCP wiki selector."
+    example  : "[{name: 'team', label: 'Team docs', description: 'Curated team knowledge', backend: 'fs', root: './team-wiki'}]"
+    mandatory: false
+  - name     : wikimountshint
+    desc     : "Opt-in: list mounted wikis (name, label, description; falls back to each mount's index.md description) in the context/search tool descriptions so the model knows which topics the wikis cover. Snapshot at tools/list time; costs prompt tokens."
+    example  : "true"
+    mandatory: false
+  - name     : wikimountshintmax
+    desc     : Maximum mounts listed by wikimountshint (default 12); the rest are summarized as "+N more"
+    example  : "12"
+    mandatory: false
+  - name     : wikigraphreconcile
+    desc     : "off|lexical|hybrid; relationship reconciliation, default off"
+    mandatory: false
+  - name     : wikigraphreconcilellm
+    desc     : "off|auto; optional grounded pair validation, default off"
+    mandatory: false
+  - name     : wikigraphreconcilemaxcandidates
+    desc     : "Maximum discovery candidates per page (default 16)"
+    mandatory: false
+  - name     : wikigraphreconcilemaxedges
+    desc     : "Maximum added concept memberships per page (default 16)"
+    mandatory: false
+  - name     : wikigraphreconcilemaxcalls
+    desc     : "Maximum relationship validation calls per invocation (default 8; 0 disables calls)"
+    mandatory: false
+  - name     : wikigraphreconcilemaxtokens
+    desc     : "Maximum estimated relationship validation tokens (default 16000)"
+    mandatory: false
+  - name     : wikigraphreconcilemaxminutes
+    desc     : "Maximum reconciliation minutes per invocation (default 1)"
+    mandatory: false
+  - name     : wikigraphreconcilemaxpages
+    desc     : "Maximum indexing or reconciliation pages per invocation (default 100)"
+    mandatory: false
+  - name     : wikigraphreconcilemaxdf
+    desc     : "Maximum shared-feature document frequency fraction (default 0.2)"
+    mandatory: false
+  - name     : wikigraphembeddingmaxcalls
+    desc     : "Maximum graph embedding cache misses per invocation (default 8)"
+    mandatory: false
+  - name     : wikigraphembeddingmaxcomparisons
+    desc     : "Maximum vector comparisons per invocation (default 10000)"
     mandatory: false
   - name     : usewikigraph
     desc     : "Enable the wiki knowledge graph. Also enabled automatically when `wikigraphfalkorhost` is provided. Search transparently appends related-page hints."
@@ -145,9 +196,38 @@ help:
     desc     : Minimum length for a shared join key to be used for cross-wiki matching
     example  : "3"
     mandatory: false
+  - name     : wikigraphproximity
+    desc     : "Re-rank graph-discovered Retrieval V2 hits by personalized PageRank proximity to the query's lexical seeds (bounded by the graph edge budget)."
+    example  : "false"
+    mandatory: false
+  - name     : wikigraphautoreconcile
+    desc     : "Reconcile graph connections right after single page writes on local wikis up to wikigraphautoreconcilemaxpages pages (CPU-only settings only; others wait for the next graph build). Default true."
+    example  : "true"
+    mandatory: false
+  - name     : wikigraphautoreconcilemaxpages
+    desc     : "Largest wiki (in pages) for which wikigraphautoreconcile runs after each write. Default 200."
+    example  : "200"
+    mandatory: false
+  - name     : wikigraphimplicitlinks
+    desc     : "Turn unlinked mentions of another page's unique title or alias into grounded MENTIONS_PAGE graph edges, weighted below explicit links (default true)."
+    example  : "true"
+    mandatory: false
   - name     : audit
     desc     : "If true (or env OJOB_MCP_AUDIT), logs every MCP tool call (tool name and arguments, handled generically by oJobMCP.yaml) plus every page actually fetched from a remote wikibackend (s3, http, es) -- backend, resolved location (s3://bucket/key, URL, or es:index/path), and byte count -- via OpenAF's log() function. The latter also covers pages fetched internally while serving search/lint/list, not just the top-level read tool call."
     example  : "false"
+    mandatory: false
+
+  - name     : modern
+    desc     : Enable modern MCP alongside the legacy protocol. Also settable with OJOB_MCP_MODERN.
+    example  : "true"
+    mandatory: false
+  - name     : wikimcpskills
+    desc     : Set false to disable skill publication on a modern MCP connection.
+    example  : "false"
+    mandatory: false
+  - name     : wikiguide
+    desc     : "Optional wiki-relative Markdown page or folder ending in /. A folder's SKILL.md is the guide entry, and modern MCP can publish its Markdown files as a skill."
+    example  : "team-handbook-guide/"
     mandatory: false
 
 todo:
@@ -157,7 +237,7 @@ todo:
   - (httpdStart   ): "${onport:-8080}"
   - (httpdHealthz ): "${onport:-8080}"
   - (httpdMetrics ): "${onport:-8080}"
-  - (httpdMCP     ): "${onport:-8080}"
+  - (wikiHttpMCP     ): "${onport:-8080}"
     ((toolPrefix )): "${toolPrefix:-}"
     ((tplDesc    )): true
     ((description)): &MCPSERVER
@@ -168,10 +248,12 @@ todo:
     ((fnsMeta)): &MCPFNSMETA
       context:
         name       : context
-        description: "[ORIENTATION] Get a compact overview of {{label}}: page count, sections, mounts, and recent changes. Call this once at the start of any wiki task before searching or reading."
+        description: "[ORIENTATION] Get a compact overview of {{label}}, including available wiki names for the wiki selector and any configured guidePath. Call once before searching when the relevant knowledge source is unknown.{{{$wikiMountsHint}}}"
         inputSchema:
           type      : object
-          properties: {}
+          properties:
+            wiki: { type: string, description: "One wiki name: primary or a mount name. Omitted means primary; retrieval status applies only to that wiki." }
+            path: { type: string, description: "Alternatively select a mount with @name/ or wiki:@name/." }
         annotations:
           title         : context
           readOnlyHint  : true
@@ -179,7 +261,7 @@ todo:
 
       search:
         name       : search
-        description: "[START HERE] Search {{label}} pages. This is lexical keyword retrieval, not semantic question answering: use specific keywords, names, aliases, and short phrases. A compatible Lucene index is used when available; otherwise the wiki is scanned. When enabled, graph-related pages may be appended as supplemental hints. Always call this before read. Returns path+title+description per match (no full page content). Then call read() with the most relevant path.{{#if ($wikiHasSourceUrl)}} Each result also carries a {{$wikiSourceField}} URL, that page's canonical citation source; cite it when you use the page's content.{{/if}}"
+        description: "[START HERE] Search {{label}} pages. context() lists wiki names. Omit wiki or use '*' for all wikis; use 'primary', a mount name, or an array for selected sources. Mounted paths remain @name/path.md. Returns compact matches through lexical keyword retrieval, not semantic question answering. Configured graph hints can add bounded related evidence; incomplete coverage cannot establish absence. Then read the best path.{{{$wikiMountsHint}}}"
         inputSchema:
           type      : object
           properties:
@@ -202,9 +284,32 @@ todo:
               type       : integer
               description: "Number of context lines before/after each match (>0 enables full per-line snippet mode)."
               default    : 0
+            applicability:
+              type: object
+              additionalProperties: false
+              description: "V2 exact applicability filters against current revisions. validAt is an inclusive UTC calendar date; this does not open historical content. Requires wikiretrievalv2=true."
+              properties:
+                product: {type: string}
+                version: {type: string}
+                platform: {type: string}
+                environment: {type: string}
+                validAt: {type: string, pattern: '^\d{4}-\d{2}-\d{2}$'}
+            maxQueries: {type: integer, minimum: 1, description: "V2 request-wide query budget."}
+            expandGraph: {type: boolean, description: "Override bounded graph discovery across selected wikis; omitted uses configured hints for weak lexical coverage, false disables it. Requires a current source graph and V2 retrieval."}
+            maxGraphExpansion: {type: integer, minimum: 0, maximum: 10, description: "V2 graph candidate attempts; default 5 when expandGraph is true."}
+            maxGraphEdges: {type: integer, minimum: 0, maximum: 4096, description: "Request-wide graph adjacency visits; default 256."}
+            maxCandidates: {type: integer, minimum: 1, description: "V2 request-wide candidate budget."}
+            maxInspected: {type: integer, minimum: 1, description: "V2 request-wide inspection budget."}
+            maxMillis: {type: integer, minimum: 1, description: "V2 request deadline budget; blocking backend limitations still apply."}
+            maxBytes: {type: integer, minimum: 1, description: "V2 returned UTF-8 byte budget including wrappers."}
             path:
               type       : string
               description: Optional single page path to scope the search.
+            wiki:
+              oneOf:
+              - { type: string }
+              - { type: array, items: { type: string } }
+              description: "Knowledge source: omitted/'*'=all, primary=main wiki, mount name=one mounted wiki, or an array of mount names."
           required  : [ query ]
         annotations:
           title         : search
@@ -213,13 +318,16 @@ todo:
 
       read:
         name       : read
-        description: "Read a page from {{label}} by path. For long pages: call with countLines=true first, then with section= to read only the relevant heading. Never read a full page when a section read suffices.{{#if ($wikiHasSourceUrl)}} The result carries a {{$wikiSourceField}} URL, that page's canonical citation source; cite it when you use the page's content.{{/if}}"
+        description: "Read a page from {{label}} by path. For long pages: call with countLines=true first, then with section= to read only the relevant heading. Never read a full page when a section read suffices.{{#if ($wikiHasSourceUrl)}} Use the {{$wikiSourceField}} URL as the citation when present. Optional originalUrl and rawUrl identify the original document and its download.{{/if}}"
         inputSchema:
           type      : object
           properties:
             path:
               type       : string
               description: "Wiki page path to read. Use @name/path.md for mounted wikis."
+            wiki:
+              type: string
+              description: "Optional primary or mount selector; with a mount, path is mount-local. Must not conflict with @name/path."
             startLine:
               type       : integer
               description: Optional 1-based start line to read from.
@@ -237,6 +345,18 @@ todo:
               type       : boolean
               description: Return compact output (path/title/body only).
               default    : false
+            charStart:
+              type       : integer
+              description: Inclusive raw UTF-16 fragment start; copy from next.
+            charEnd:
+              type       : integer
+              description: Exclusive raw UTF-16 fragment end; copy from next.
+            charOffset:
+              type       : integer
+              description: UTF-16 character offset within the pinned selected range; copy from next.
+            revision:
+              type       : string
+              description: Revision from next; changed content returns stale-reference.
             maxChars:
               type       : integer
               description: Maximum characters returned by agentic MCP reads (default 8000; continuation is returned when exceeded).
@@ -248,7 +368,7 @@ todo:
 
       open:
         name       : open
-        description: "Inspect a page cheaply before reading it. Returns front matter, size, links, and heading boundaries, never the Markdown body. Pass a path or a wiki: reference returned by agentic search.{{#if ($wikiHasSourceUrl)}} The result carries a {{$wikiSourceField}} URL, that page's canonical citation source; cite it when you use the page's content.{{/if}}"
+        description: "Inspect a page cheaply before reading it. Returns front matter, size, links, and heading boundaries, never the Markdown body. Pass a path or a wiki: reference returned by agentic search.{{#if ($wikiHasSourceUrl)}} Use the {{$wikiSourceField}} URL as the citation when present. Optional originalUrl and rawUrl identify the original document and its download.{{/if}}"
         inputSchema:
           type      : object
           properties:
@@ -285,7 +405,7 @@ todo:
 
       grep:
         name       : grep
-        description: "Find exact terms inside one known page or folder. Returns bounded matching lines and small surrounding context; it never returns a whole document.{{#if ($wikiHasSourceUrl)}} The result carries a {{$wikiSourceField}} URL, that page's canonical citation source; cite it when you use the page's content.{{/if}}"
+        description: "Find exact terms inside one known page or folder. Returns bounded matching lines and small surrounding context; it never returns a whole document.{{#if ($wikiHasSourceUrl)}} Use the {{$wikiSourceField}} URL as the citation when present. Optional originalUrl and rawUrl identify the original document and its download.{{/if}}"
         inputSchema:
           type      : object
           properties:
@@ -293,6 +413,8 @@ todo:
             pattern: { type: string, description: "Literal match by default; set regex=true only when needed." }
             limit: { type: integer, default: 20 }
             contextLines: { type: integer, default: 1 }
+            maxChars: { type: integer, default: 8000, description: "UTF-16 character cap per matching-line fragment; copy next to resume a long line." }
+            cursor: { type: object, description: "Copy the cursor from next; binds scope, pattern, ordering and revision." }
             regex: { type: boolean, default: false }
             caseSensitive: { type: boolean, default: false }
           required  : [ path, pattern ]
@@ -396,12 +518,12 @@ todo:
           readOnlyHint  : true
           idempotentHint: true
 
-    ((fns    )): &MCPFNS
+    ((fns)): &MCPFNS
       context  : Wiki context overview
       search   : Wiki search pages
       read     : Wiki read page
-      open     : Wiki inspect page structure
-      navigate : Wiki navigate structure
+      open     : Wiki open page
+      navigate : Wiki navigate content
       grep     : Wiki grep known content
       related  : Wiki related pages
       browse   : Wiki browse section
@@ -409,7 +531,7 @@ todo:
       backlinks: Wiki backlinks
       list     : Wiki list pages
   ((else)):
-  - (stdioMCP  ): *MCPSERVER
+  - (wikiStdioMCP  ): *MCPSERVER
     ((toolPrefix)): "${toolPrefix:-}"
     ((tplDesc   )): true
     ((fnsMeta   )): *MCPFNSMETA
@@ -432,6 +554,37 @@ include:
 - oJobMCP.yaml
 
 jobs:
+- name: Start Wiki HTTP MCP
+  typeArgs:
+    shortcut:
+      name  : wikiHttpMCP
+      keyArg: port
+      args  :
+        description: description
+        toolPrefix : toolPrefix
+        tplDesc    : tplDesc
+        fnsMeta    : fnsMeta
+        fns        : fns
+  from: Set Wiki MCP Skills
+  to  : HTTP MCP Server
+
+- name: Start Wiki STDIO MCP
+  typeArgs:
+    shortcut:
+      name  : wikiStdioMCP
+      keyArg: description
+      args  :
+        toolPrefix : toolPrefix
+        tplDesc    : tplDesc
+        fnsMeta    : fnsMeta
+        fns        : fns
+  from: Set Wiki MCP Skills
+  to  : STDIO MCP Server
+
+- name: Set Wiki MCP Skills
+  exec: | #js
+    args.skills = global.__miniAMcpWiki.skills
+
 - name : Init
   check:
     in:
@@ -451,6 +604,9 @@ jobs:
       wikihttptimeout      : toNumber.isNumber.default(30000)
       wikiartifactrefreshsecs: toNumber.isNumber.default(0)
       wikiindexdir         : isString.default(__)
+      wikiretrievalv2: toBoolean.isBoolean.default(__)
+      wikiretrievalconfig: isString.default(__)
+      wikitelemetry        : toBoolean.isBoolean.default(__)
       wikilexical          : isString.default(__)
       wikisourceurl        : isString.default(__)
       wikisourcefield      : isString.default("sourceUrl")
@@ -469,23 +625,36 @@ jobs:
       wikigraphcrossdepth : toNumber.isNumber.default(__)
       wikigraphcrossmaxdf : toNumber.isNumber.default(__)
       wikigraphcrossminkeylen: toNumber.isNumber.default(__)
+      wikigraphproximity  : toBoolean.isBoolean.default(__)
+      wikigraphimplicitlinks: toBoolean.isBoolean.default(__)
+      wikigraphautoreconcile: toBoolean.isBoolean.default(__)
+      wikigraphautoreconcilemaxpages: toNumber.isNumber.default(__)
       label               : isString.default("wiki")
       wikimounts          : isString.default(__)
+      wikimountshint      : toBoolean.isBoolean.default(false)
+      wikimountshintmax   : toNumber.isNumber.default(12)
       audit               : default(__)
   exec : | #js
-    loadLib("mini-a-mcp-wiki.js")
-    __miniAMcpWikiInit(args, {
+    var miniALibraryRoot = String(new java.io.File(String(ow.oJob.__file)).getCanonicalFile().getParentFile().getParent())
+    if (!io.fileExists(miniALibraryRoot + "/js/mini-a-paths.js")) miniALibraryRoot = getOPackPath("mini-a")
+    if (!isString(miniALibraryRoot) || !io.fileExists(miniALibraryRoot + "/js/mini-a-paths.js")) throw new Error("Cannot locate the Mini-A package for " + ow.oJob.__file)
+    loadLib(miniALibraryRoot + "/js/mini-a-paths.js")
+    __miniAPackageRoot = __miniAResolvePackageRoot(miniALibraryRoot)
+    loadLib(__miniAPath("js/wiki/mini-a-mcp-wiki.js"))
+    var info = __miniAMcpWikiInit(args, {
       access   : "ro",
       readonly : true,
       agenticRetrieval: true,
       logPrefix: "mcp-wiki"
     })
+    info.guides = __miniAMcpWikiGuides(global.__wikiManager, args.wikiguide)
+    __miniAMcpWikiSkills(args, info, false)
 
 - name : Wiki context overview
   check:
     in: {}
   exec : | #js
-    return global.__wikiTool.wiki({ operation: "context" })
+    return __miniAMcpWikiContext(args)
 
 - name : Wiki list pages
   check:
@@ -494,13 +663,15 @@ jobs:
       withMeta: toBoolean.isBoolean.default(false)
       limit   : toNumber.isNumber.default(200)
       compact : toBoolean.isBoolean.default(false)
+      wiki    : default(__)
   exec : | #js
     return global.__wikiTool.wiki({
       operation: "list",
       path     : args.path,
       withMeta : args.withMeta,
       limit    : args.limit,
-      compact  : args.compact
+      compact  : args.compact,
+      wiki     : args.wiki
     })
 
 - name : Wiki tree
@@ -509,12 +680,14 @@ jobs:
       path   : isString.default("")
       depth  : toNumber.isNumber.default(3)
       compact: toBoolean.isBoolean.default(true)
+      wiki   : default(__)
   exec : | #js
     return global.__wikiTool.wiki({
       operation: "tree",
       path     : args.path,
       depth    : args.depth,
-      compact  : args.compact
+      compact  : args.compact,
+      wiki     : args.wiki
     })
 
 - name : Wiki browse section
@@ -522,11 +695,13 @@ jobs:
     in:
       path   : isString.default("")
       compact: toBoolean.isBoolean.default(true)
+      wiki   : default(__)
   exec : | #js
     return global.__wikiTool.wiki({
       operation: "browse",
       path     : args.path,
-      compact  : args.compact
+      compact  : args.compact,
+      wiki     : args.wiki
     })
 
 - name : Wiki read page
@@ -538,15 +713,27 @@ jobs:
       section   : isString.default(__)
       countLines: toBoolean.isBoolean.default(false)
       compact   : toBoolean.isBoolean.default(false)
+      wiki      : default(__)
+      charStart : toNumber.isNumber.default(__)
+      charEnd   : toNumber.isNumber.default(__)
+      charOffset: toNumber.isNumber.default(__)
+      revision  : isString.default(__)
+      maxChars  : toNumber.isNumber.default(__)
   exec : | #js
     return global.__wikiTool.wiki({
       operation : "read",
+      charStart : args.charStart,
+      charEnd   : args.charEnd,
+      charOffset: args.charOffset,
+      revision  : args.revision,
+      maxChars  : args.maxChars,
       path      : args.path,
       lineStart : args.startLine,
       lineEnd   : args.endLine,
       section   : args.section,
       countLines: args.countLines,
-      compact   : args.compact
+      compact   : args.compact,
+      wiki      : args.wiki
     })
 
 - name : Wiki search pages
@@ -558,6 +745,16 @@ jobs:
       regex        : toBoolean.isBoolean.default(false)
       contextLines : toNumber.isNumber.default(0)
       path         : isString.default("")
+      wiki         : default(__)
+      applicability: default(__)
+      maxQueries: default(__)
+      expandGraph: toBoolean.isBoolean.default(__)
+      maxGraphExpansion: default(__)
+      maxGraphEdges: default(__)
+      maxCandidates: default(__)
+      maxInspected: default(__)
+      maxMillis: default(__)
+      maxBytes: default(__)
   exec : | #js
     return global.__wikiTool.wiki({
       operation    : "search",
@@ -567,7 +764,17 @@ jobs:
       regex        : args.regex,
       contextLines : args.contextLines,
       path         : args.path,
-      compact      : args.contextLines === 0
+      compact      : args.contextLines === 0,
+      wiki         : args.wiki,
+      applicability: args.applicability,
+      maxQueries: args.maxQueries,
+      expandGraph: args.expandGraph,
+      maxGraphExpansion: args.maxGraphExpansion,
+      maxGraphEdges: args.maxGraphEdges,
+      maxCandidates: args.maxCandidates,
+      maxInspected: args.maxInspected,
+      maxMillis: args.maxMillis,
+      maxBytes: args.maxBytes
     })
 
 - name : Wiki backlinks
@@ -575,9 +782,49 @@ jobs:
     in:
       path   : isString
       compact: toBoolean.isBoolean.default(true)
+      wiki   : default(__)
   exec : | #js
     return global.__wikiTool.wiki({
       operation: "backlinks",
       path     : args.path,
-      compact  : args.compact
+      compact  : args.compact,
+      wiki     : args.wiki
     })
+
+- name : Wiki open page
+  check:
+    in:
+      path: isString
+      maxHeadings: toNumber.isNumber.default(40)
+  exec : | #js
+    return global.__wikiTool.wiki(merge(args, {operation:"open"}))
+
+- name : Wiki navigate content
+  check:
+    in:
+      path: isString
+      section: isString.default(__)
+  exec : | #js
+    return global.__wikiTool.wiki(merge(args, {operation:"navigate"}))
+
+- name : Wiki grep known content
+  check:
+    in:
+      path: isString
+      pattern: isString
+      limit: toNumber.isNumber.default(20)
+      contextLines: toNumber.isNumber.default(1)
+      maxChars: toNumber.isNumber.default(8000)
+      regex: toBoolean.isBoolean.default(false)
+      caseSensitive: toBoolean.isBoolean.default(false)
+      cursor: default(__)
+  exec : | #js
+    return global.__wikiTool.wiki(merge(args, {operation:"grep"}))
+
+- name : Wiki related pages
+  check:
+    in:
+      path: isString
+      limit: toNumber.isNumber.default(10)
+  exec : | #js
+    return global.__wikiTool.wiki(merge(args, {operation:"related"}))
