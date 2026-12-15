@@ -1,0 +1,55 @@
+help:
+  text: |
+    Permanently revoke exposed GitHub credentials. GitHub notifies the owners.
+    Supply token or tokens, or set GITHUB_REVOKE_TOKENS to keep secrets off the command line.
+    GitHub accepts up to 1000 credentials per request and returns no per-token results.
+    https://docs.github.com/en/rest/credentials/revoke?apiVersion=2026-03-10
+  expects:
+  - name     : tokens
+    desc     : A GitHub token or a comma-separated list of tokens.
+    example  : "ghp_...,github_pat_..."
+    mandatory: false
+  - name     : token
+    desc     : Alias for tokens.
+    example  : "ghp_..."
+    mandatory: false
+
+todo:
+- Revoke GitHub credentials
+
+ojob:
+  logToConsole: false
+
+jobs:
+- name : Revoke GitHub credentials
+  catch: |
+    printErr(exception)
+    exit(1)
+  exec : |
+    if (isDef(args.tokens) && isDef(args.token)) throw "Specify either token or tokens."
+    var input = isDef(args.tokens) ? args.tokens : args.token
+    if (isUnDef(input)) input = getEnv("GITHUB_REVOKE_TOKENS")
+    if (!isString(input) || !input.trim()) throw "Provide token, tokens or GITHUB_REVOKE_TOKENS."
+
+    var credentials = input.split(",").map(t => t.trim())
+    if (credentials.length > 1000) throw "Provide at most 1000 tokens per request."
+    if (credentials.some(t => !/^(ghp_|github_pat_|gho_|ghu_|ghr_)[A-Za-z0-9_]+$/.test(t)))
+      throw "Expected non-empty GitHub tokens starting with ghp_, github_pat_, gho_, ghu_ or ghr_."
+
+    ow.loadObj()
+    var http = new ow.obj.http(__, __, __, __, __, __, __, { followRedirects: false })
+    try {
+      http.post("https://api.github.com/credentials/revoke", stringify({ credentials: credentials }, __, ""), {
+        "Accept"              : "application/vnd.github+json",
+        "Content-Type"        : "application/json",
+        "X-GitHub-Api-Version": "2026-03-10"
+      })
+    } catch (e) {
+      // HTTP exceptions may contain credentials. Report only the status below.
+      if (isUnDef(http.responseCode())) throw "Could not reach GitHub to request revocation."
+    } finally {
+      http.close()
+    }
+    var status = http.responseCode()
+    if (status != 202) throw "GitHub rejected the revocation request (HTTP " + status + ")."
+    ow.oJob.output({ accepted: credentials.length, status: status }, args)
