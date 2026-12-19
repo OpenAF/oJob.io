@@ -13,84 +13,50 @@ help:
   - name     : arch
     desc     : Force the architecture (e.g. armv5, armv6, armv7, aarch64, x86_64, x86, i686)
     example  : x86_64
-    mandatory: false    
+    mandatory: false
+  - name: version
+    desc: Stable binary version with or without v. Omit to discover releases using optional GITHUB_TOKEN or GH_TOKEN.
 
 init:
   url: https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+
+include:
+- ojob.io/git/hub/_installRelease
 
 todo:
 - Get HELM
 
 ojob:
-  opacks      :
-  - openaf: 20211229
-  catch       : logErr(exception)
-  logToConsole: true   # to change when finished
-        
+  opacks:
+  - openaf: 20231222
+  catch       : printErr(exception); exit(1, true)
+  logToConsole: true
 
 jobs:
-# ----------------------
+# Install the helm release
 - name : Get HELM binary
   check:
     in:
       path: isString.default(".")
-      os  : isString.default(__)
-      arch: isString.default(__)
-  exec : | #js
-    // Check OS and arch
-    var os, arch
-    if (isDef(args.os)) {
-      os = args.os
-    } else {
-      os = ow.format.isWindows() ? "windows" : $sh("echo `uname`|tr '[:upper:]' '[:lower:]'").get(0).stdout.trim()
-    }
-    if (isDef(args.arch)) {
-      arch = args.arch
-    } else {
-      arch = $sh("uname -m").get(0).stdout.trim()
-    }
+  exec : |
+    args.tool = "helm"
+  to   : Install release binary
 
-    if (arch.startsWith("armv5")) arch = "armv5"
-    if (arch.startsWith("armv6")) arch = "armv6"
-    if (arch.startsWith("armv7")) arch = "arm"
-    if (arch == "aarch64") arch = "arm64"
-    if (arch == "x86") arch = "386"
-    if (arch == "x86_64") arch = "amd64"
-    if (arch == "i686") arch = "386"
-    if (arch == "i386") arch = "386"
-
-    // Get the tgz
-    var rels = $rest().get("https://api.github.com/repos/helm/helm/releases")
-    var version = $from(rels).equals("draft", false).equals("prerelease", false).select(r => r.tag_name).sort((a,b) => ow.format.semver(a.substring(1)).lowerEquals(b.substring(1)) ? 1 : -1)[0]
-    var tmp = io.createTempFile("helm_", ".tgz")
-    var url = "https://get.helm.sh/helm-" + version + "-" + os + "-" + arch + ".tar.gz"
-    log("Downloading " + url + "...")
-    $rest().get2File(tmp, url)
-
-    var is = Packages.org.apache.commons.compress.archivers.tar.TarArchiveInputStream(io.readFileGzipStream(tmp))
-    var _e = is.getNextTarEntry()
-    while(_e != null && String(_e.getName()).replace(/^.+\//, "") != "helm") _e = is.getNextTarEntry()
-    if (_e != null) {
-      log("Writing " + args.path + "/helm...")
-      ioStreamCopy(io.writeFileStream(args.path + "/helm"), is)
-      $sh("chmod u+x " + args.path + "/helm").exec()
-    } else
-      throw("Can't find 'helm' utility in downloaded version")
-
-# ---------------
+# Preserve the upstream install script when no destination is specified
 - name : Get HELM
-  exec : | #js
+  exec : |
     if (isDef(args.path)) {
       $job("Get HELM binary", args)
     } else {
+      var version = args.version
+      if (isDef(version) && !/^v?\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid stable version for helm")
       var tmp = io.createTempFile("helm_", ".sh")
-
-      // Get helm install script
-      $rest().get2File(tmp, args.init.url)
-      
-      // Determine if bash is available else fallback to sh
-      var shell = (io.fileExists("/bin/bash") ? "/bin/bash" : "/bin/sh")
-      $sh([shell, tmp])
-      .prefix("helm")
-      .get(0)
+      try {
+        $rest({ throwExceptions: true }).get2File(tmp, args.init.url)
+        if (!io.readFileString(tmp).startsWith("#!")) throw new Error("Invalid Helm installation script")
+        var env = { GITHUB_TOKEN: "", GH_TOKEN: "" }
+        if (isDef(version)) env.DESIRED_VERSION = "v" + version.replace(/^v/, "")
+        var shell = io.fileExists("/bin/bash") ? "/bin/bash" : "/bin/sh"
+        if ($sh([shell, tmp]).envs(env, true).prefix("helm").exec(0).exitcode != 0) throw new Error("Helm installation failed")
+      } finally { io.rm(tmp) }
     }

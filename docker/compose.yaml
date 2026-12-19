@@ -7,9 +7,15 @@ help:
     example  : /usr/local/bin
     mandatory: false
   - name     : container
-    desc     : If container=true will try to download the binary docker-compose
+    desc     : Use the Docker container wrapper instead of downloading a binary
     example  : true
-    mandatory: false 
+    mandatory: false
+  - name: os
+    desc: Target operating system (defaults to the host)
+  - name: arch
+    desc: Target architecture (defaults to the host)
+  - name: version
+    desc: Stable binary version with or without v. Omit to discover releases using optional GITHUB_TOKEN or GH_TOKEN.
 
 init:
   script: |
@@ -80,8 +86,8 @@ init:
     # shellcheck disable=SC2086
     exec docker run --rm $DOCKER_RUN_OPTIONS $DOCKER_ADDR $COMPOSE_OPTIONS $VOLUMES -w "$(pwd)" $IMAGE "$@"
 
-
 include:
+- ojob.io/git/hub/_installRelease
 - ojob.io/docker/_common
 
 todo:
@@ -93,10 +99,10 @@ todo:
   when: pull
 
 ojob:
-  opacks      :
-  - openaf: 20211229
-  catch       : logErr(exception);
-  logToConsole: true   # to change when finished
+  opacks:
+  - openaf: 20231222
+  catch       : printErr(exception); exit(1, true)
+  logToConsole: true
 
 jobs:
 - name : Check options
@@ -106,58 +112,24 @@ jobs:
   exec : |
     if (args.container) ow.oJob.setState("pull"); else ow.oJob.setState("download")
 
-# -----------------------------
+# Install the docker-compose release
 - name : Download docker-compose
   check:
     in:
-       path: isString.default("/usr/local/bin")
+      path: isString.default("/usr/local/bin")
   exec : |
-    var res = $rest().get("https://api.github.com/repos/docker/compose/releases")
-    res = $from(res)
-          .equals("draft", false)
-          .equals("prerelease", false)
-          .sort("-published_at")
+    args.tool = "docker-compose"
+  to   : Install release binary
 
-    if (res.any()) {        
-        var os   = ow.format.isWindows() ? "windows" : $sh("echo `uname`|tr '[:upper:]' '[:lower:]'").get(0).stdout.trim()
-        var arch = $sh("uname -m").get(0).stdout.trim()
-        
-        if (arch.startsWith("armv6")) arch = "armv6"
-        if (arch.startsWith("armv7")) arch = "armv7"
-        if (arch == "aarch64") arch = "aarch64"
-        if (arch == "ppc64le") arch = "ppc64le"
-        if (arch == "s390x") arch = "s390x"
-        if (arch == "amd64") arch = "x86_64"
-
-        var tagName = res.at(0).tag_name
-        var url = "https://github.com/docker/compose/releases/download/" + tagName + "/docker-compose-" + os + "-" + arch + (os == "windows" ? ".exe" : "")
-        var _head = $rest().head(url)
-        if (isDef(_head) && isDef(_head.responseCode) && _head.responseCode == 200) {
-            log("Downloading " + url + " (" + ow.format.toBytesAbbreviation(_head.response["content-length"]) + ")...")
-            $rest().get2File(args.path + "/docker-compose" + (os == "windows" ? ".exe" : ""), url)
-
-            if (os != "windows") {
-                log("Setting execution permissions to script...");
-                $sh("chmod u+x " + args.path + "/docker-compose").exec();
-            }
-        } else {
-            throw "Can't find '" + url + "'. Alternatively try with the container=true option." 
-        }
-    }
-
-# --------------------------
+# Install the container wrapper
 - name : Pull docker-compose
   deps :
   - Check for docker
   check:
     in:
-       path: isString.default("/usr/local/bin")
+      path: isString.default("/usr/local/bin")
   exec : |
-    log("Retrieve docker/compose image...");
-    $sh("docker pull docker/compose").exec();
-
-    log("Generate script in " + args.path + "...");
-    io.writeFileString(args.path + "/docker-compose", args.init.script);
-    
-    log("Setting execution permissions to script...");
-    $sh("chmod u+x " + args.path + "/docker-compose").exec();
+    if ($sh("docker pull docker/compose").exec(0).exitcode != 0) throw new Error("Cannot pull docker/compose")
+    var script = args.path + "/docker-compose"
+    io.writeFileString(script, args.init.script)
+    if ($sh(["chmod", "u+x", script]).exec(0).exitcode != 0) throw new Error("Cannot make docker-compose executable")

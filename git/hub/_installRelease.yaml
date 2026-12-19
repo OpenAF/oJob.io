@@ -1,0 +1,187 @@
+# Shared by the Helm, nerdctl, Compose and MinIO client installers.
+jobs:
+- name : Install release binary
+  help :
+    text: Resolve a stable release and install a single executable.
+    expects:
+    - name    : tool
+      desc    : helm, nerdctl, docker-compose or mc
+      required: true
+    - name    : path
+      desc    : Destination directory
+      required: true
+    - name: version
+      desc: Optional release tag to skip GitHub discovery
+  check:
+    in:
+      tool   : isString.oneOf(["helm","nerdctl","docker-compose","mc"])
+      path   : isString
+      version: isString.default(__)
+      arch   : isString.default(__)
+      os     : isString.default(__)
+  exec : | #js
+    // Normalize legacy platform names before constructing any URLs.
+    ow.loadObj()
+    var tool = args.tool
+    var repo = { helm: "helm/helm", nerdctl: "containerd/nerdctl", "docker-compose": "docker/compose", mc: "minio/mc" }[tool]
+    var os = args.os || String(java.lang.System.getProperty("os.name")).toLowerCase().split(" ")[0]
+    var arch = args.arch || String(java.lang.System.getProperty("os.arch"))
+    if (tool == "mc") {
+      var legacy = { windows: "windows-amd64", macos: "darwin-amd64", macosarm: "darwin-arm64", linuxarm: "linux-arm64", linux: "linux-amd64" }
+      var platform = Object.prototype.hasOwnProperty.call(legacy, arch) ? legacy[arch] : arch
+      if (/^(windows|darwin|linux)-(amd64|arm64)$/.test(platform)) {
+        os = platform.split("-")[0]
+        arch = platform.split("-")[1]
+      }
+    }
+    if (os == "mac" || os == "macos") os = "darwin"
+    if (arch == "x86_64") arch = "amd64"
+    if (/^(aarch64(_be)?|armv8[b1])$/.test(arch)) arch = "arm64"
+    if (/^(x86|i[36]86)$/.test(arch)) arch = "386"
+    arch = arch.replace(/^(armv[567]).*$/, "$1")
+    if (tool == "helm" && arch == "armv7") arch = "arm"
+    if (tool == "docker-compose") {
+      if (arch == "amd64") arch = "x86_64"
+      if (arch == "arm64") arch = "aarch64"
+    }
+    if (!/^(linux|darwin|windows|freebsd)$/.test(os) || !/^(amd64|arm64|x86_64|aarch64|386|arm|armv[567]|ppc64le|s390x|riscv64|loong64)$/.test(arch))
+      throw new Error("Unsupported platform for " + tool)
+
+    // Bound attempts and never shorten a server-specified delay.
+    var request = function(url, file) {
+      var api = isUnDef(file)
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        var client = new ow.obj.http(__, __, __, __, __, __, __, { followRedirects: !api, callTimeout: api ? 20000 : 180000 })
+        var code = __, headers = {}, body = "", failed = false
+        try {
+          if (api) {
+            // Credentials only go to the fixed API host. Never log response bodies or request headers.
+            var token = getEnv("GITHUB_TOKEN") || getEnv("GH_TOKEN")
+            var auth = { Accept: "application/vnd.github+json" }
+            if (token) auth.Authorization = "Bearer " + token
+            client.setThrowExceptions(false)
+            body = String(client.get(url, __, auth).response)
+          } else {
+            var result = $rest({ httpClient: client, throwExceptions: true }).get2File(file, url)
+            if (isDef(result) && isDef(result.error)) failed = true
+          }
+        } catch(e) {
+          failed = true
+        } finally {
+          code = client.responseCode()
+          var original = client.responseHeaders() || {}
+          Object.keys(original).forEach(k => headers[k.toLowerCase()] = String(original[k]))
+          client.close()
+        }
+        if (!failed && code == 200) return body
+
+        // An ordinary forbidden response is permanent, even with a future quota reset.
+        var retry = headers["retry-after"], reset = headers["x-ratelimit-reset"]
+        var exhausted = headers["x-ratelimit-remaining"] == "0"
+        var limited = code == 429 || (code == 403 && (exhausted || isDef(retry) || /rate limit|abuse detection/i.test(body)))
+        var delay = 1000 * Math.pow(2, attempt - 1)
+        if (isDef(retry)) {
+          var wait = /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - now()
+          if (!isNaN(wait)) delay = Math.max(0, wait)
+        }
+        var hasReset = /^\d+$/.test(reset) && (exhausted || isUnDef(retry))
+        if (limited && hasReset) delay = Math.max(delay, Number(reset) * 1000 - now())
+        if (limited && isUnDef(retry) && !hasReset) delay = 60000
+        var transientFailure = limited || isUnDef(code) || code == 408 || code >= 500 || (failed && code == 200)
+        var reason = (api ? "GitHub release lookup" : tool + " download") + (isDef(code) ? " HTTP " + code : " connection failure")
+        if (limited) {
+          reason += " rate limited, retry after " + Math.ceil(delay / 1000) + "s"
+          if (api) reason += ". Set GITHUB_TOKEN or specify version"
+        }
+        if (!transientFailure || attempt == 3 || delay > 30000) throw new Error(reason + " (attempt " + attempt + ")")
+        sleep(delay, true)
+      }
+    }
+
+    // MinIO retired dl.min.io. Use the final official GitHub release by default.
+    var tag = args.version
+    var stable = /^v\d+\.\d+\.\d+$/
+    if (tool == "mc") {
+      if (isUnDef(tag)) tag = "RELEASE.2025-08-13T08-35-41Z"
+      if (!/^RELEASE\.\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ$/.test(tag)) throw new Error("Invalid mc release tag")
+    } else if (isDef(tag)) {
+      if (/^\d/.test(tag)) tag = "v" + tag
+      if (!stable.test(tag)) throw new Error("Invalid stable version for " + tool)
+    } else {
+      var releases
+      var raw = request("https://api.github.com/repos/" + repo + "/releases")
+      try { releases = JSON.parse(raw) } catch(e) { throw new Error("Invalid GitHub release JSON for " + repo) }
+      if (isMap(releases) && isString(releases.message) && /rate limit/i.test(releases.message))
+        throw new Error("GitHub rate limited. Set GITHUB_TOKEN or specify version")
+      if (!isArray(releases)) throw new Error("Expected a GitHub release list for " + repo)
+      var candidates = releases.filter(r => isMap(r) && r.draft === false && r.prerelease === false && isString(r.tag_name) && stable.test(r.tag_name))
+      if (candidates.length == 0) throw new Error("No valid stable release for " + repo)
+      if (tool == "helm") {
+        ow.loadFormat()
+        candidates.sort((a, b) => ow.format.semver(a.tag_name.substring(1)).lowerEquals(b.tag_name.substring(1)) ? 1 : -1)
+      } else {
+        candidates.sort((a, b) => String(b.published_at || "").localeCompare(String(a.published_at || "")))
+      }
+      tag = candidates[0].tag_name
+    }
+
+    // Use fixed origins and the release-specific asset naming conventions.
+    var ext = os == "windows" ? ".exe" : ""
+    var name = tool + ext, platform = os + "-" + arch
+    var url = "https://github.com/" + repo + "/releases/download/" + tag + "/"
+    switch (tool) {
+    case "helm": url = "https://get.helm.sh/helm-" + tag + "-" + platform + ".tar.gz"; break
+    case "nerdctl": url += "nerdctl-" + tag.substring(1) + "-" + platform + ".tar.gz"; break
+    case "docker-compose": url += "docker-compose-" + platform + ext; break
+    case "mc": url += "mc." + platform + "." + tag + ext; break
+    }
+
+    // Stage alongside the target even on runtimes that open the file before the request.
+    var files = java.nio.file.Files, move = java.nio.file.StandardCopyOption
+    var target = new java.io.File(args.path, name).toPath().toAbsolutePath()
+    var stage = files.createTempFile(target.getParent(), ".install-", ".part"), archive
+    try {
+      log("Downloading " + url)
+      if (tool == "helm" || tool == "nerdctl") {
+        archive = files.createTempFile("release-", ".tar.gz")
+        request(url, String(archive))
+        var gzip = io.readFileGzipStream(String(archive)), tar
+        try {
+          tar = new Packages.org.apache.commons.compress.archivers.tar.TarArchiveInputStream(gzip)
+          var entry, found = false
+          while ((entry = tar.getNextTarEntry()) != null) {
+            var expected = tool == "helm" ? platform + "/" + name : name
+            if (String(entry.getName()).replace(/^\.\//, "") != expected) continue
+            if (found || !entry.isFile() || entry.isLink() || entry.isSymbolicLink() || entry.getSize() <= 0)
+              throw new Error("Invalid archive entry for " + name)
+            if (files.copy(tar, stage, move.REPLACE_EXISTING) != entry.getSize()) throw new Error("Truncated " + name)
+            found = true
+          }
+          if (!found) throw new Error("Missing " + name + " in release archive")
+          gzip.transferTo(java.io.OutputStream.nullOutputStream())
+        } finally {
+          if (isDef(tar)) tar.close()
+          else gzip.close()
+        }
+      } else {
+        request(url, String(stage))
+      }
+
+      // Reject HTML and JSON error pages served with status 200.
+      var input = files.newInputStream(stage)
+      try {
+        var magic = String(java.util.HexFormat.of().formatHex(input.readNBytes(4))).toLowerCase()
+        if (!/^(7f454c46|4d5a....|cffaedfe|feedfacf|cafebabe)$/.test(magic)) throw new Error("Invalid executable for " + name)
+      } finally { input.close() }
+      if (target.getFileSystem().supportedFileAttributeViews().contains("posix"))
+        files.setPosixFilePermissions(stage, java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x"))
+      try {
+        files.move(stage, target, move.ATOMIC_MOVE, move.REPLACE_EXISTING)
+      } catch(e) {
+        if (!(e.javaException instanceof java.nio.file.AtomicMoveNotSupportedException)) throw e
+        files.move(stage, target, move.REPLACE_EXISTING)
+      }
+    } finally {
+      files.deleteIfExists(stage)
+      if (isDef(archive)) files.deleteIfExists(archive)
+    }
