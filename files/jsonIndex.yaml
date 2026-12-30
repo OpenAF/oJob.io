@@ -47,16 +47,17 @@ code:
         if (!uri.trim().endsWith("/")) uri += "/"
 
         var lst = io.listFiles(args.path).files
+        if (!isArray(lst)) throw "Can't list '" + args.path + "' (not found, not a folder or no permission to read it)"
         if (isDef(args.filter))   lst = $path(lst, args.filter)
         if (isDef(args.ffilter))  {
           args.ffilter = args.ffilter.replace(/\.select\(.+$/, "")
-          lst = $from(lst).query(af.fromNLinq(args.ffilter)).select()
+          lst = $from(lst).query(af.fromNLinq(args.ffilter))
         }
 
         var theList = $from(lst).sort("-isDirectory", "filename").select()
 
         theList = theList.map(f => ({
-          filename: encodeURI(uri + f.filename + (f.isDirectory ? "/" : "")),
+          filename: encodeURI(uri) + encodeURIComponent(f.filename) + (f.isDirectory ? "/" : ""),
           lastModified: new Date(f.lastModified),
           size: f.size
         }))

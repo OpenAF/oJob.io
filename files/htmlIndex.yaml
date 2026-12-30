@@ -41,20 +41,23 @@ jobs:
   exec : |
     var content = ""
     
-    var uri  = args.uri
+    var uri  = isDef(args.uri) ? args.uri : ""
+    if (uri.trim().length > 0 && !uri.trim().endsWith("/")) uri += "/"
     ow.template.addHelper("encodeURI", encodeURI)
+    ow.template.addHelper("encodeURIComponent", encodeURIComponent)
 
     if (isDef(args.uri)) content += "## " + args.uri + "\n\n"
 
     content += "| Filename | Last modified | Size | Size in bytes |\n"
     content += "|----------|:-------------:|-----:|--------------:|\n"
-    content += "{{#each this}}| {{#if isDirectory}}__[{{filename}}/]({{encodeURI uri}}{{encodeURI filename}}/)__ | {{fLastModified}} | | {{else}} [{{filename}}]({{#if uri}}{{encodeURI uri}}{{/if}}{{encodeURI filename}}) | {{fLastModified}} {{/if}} | {{fSize}} | {{size}} | \n{{/each}}"
+    content += "{{#each this}}| {{#if isDirectory}}__[{{filename}}/]({{#if uri}}{{encodeURI uri}}{{/if}}{{encodeURIComponent filename}}/)__ | {{fLastModified}} | | {{else}} [{{filename}}]({{#if uri}}{{encodeURI uri}}{{/if}}{{encodeURIComponent filename}}) | {{fLastModified}} {{/if}} | {{fSize}} | {{size}} | \n{{/each}}"
 
     var lst = io.listFiles(args.path).files
+    if (!isArray(lst)) throw "Can't list '" + args.path + "' (not found, not a folder or no permission to read it)"
     if (isDef(args.filter))   lst = $path(lst, args.filter)
     if (isDef(args.ffilter))  {
       args.ffilter = args.ffilter.replace(/\.select\(.+$/, "")
-      lst = $from(lst).query(af.fromNLinq(args.ffilter)).select()
+      lst = $from(lst).query(af.fromNLinq(args.ffilter))
     }
 
     var theList = $from(lst).sort("-isDirectory", "filename").select((f) => {
